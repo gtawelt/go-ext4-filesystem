@@ -1,13 +1,14 @@
 package ext4
 
 import (
-	"bytes"
-	"errors"
-	"golang.org/x/xerrors"
+	"encoding/binary"
 	"io"
 	"io/fs"
 	"path/filepath"
+	"sort"
 	"time"
+
+	"golang.org/x/xerrors"
 )
 
 var (
@@ -19,16 +20,154 @@ var (
 // File is implemented io/fs File interface
 type File struct {
 	FileInfo
-	fs           *FileSystem
-	buffer       *bytes.Buffer
-	filePath     string
-	currentBlock int64
-	size         int64
-	blockSize    int64
-	table        dataTable
+	fs       *FileSystem
+	filePath string
+	size     int64
+	// blockSize is the logical block size of the file system.
+	blockSize int64
+	// blocks locates the data of a logical block.
+	blocks blockSource
+	// off is the read position in bytes; every File keeps its own, so Files
+	// opened from one FileSystem can be read concurrently.
+	off int64
 }
 
+// dataTable maps logical blocks to byte offsets. It is used by tests and for
+// small, fully resolved maps.
 type dataTable map[int64]int64
+
+func (t dataTable) offset(block int64) (int64, bool, error) {
+	off, ok := t[block]
+	return off, ok, nil
+}
+
+// blockSource locates the image bytes of a logical block. present is false for
+// sparse holes and unwritten extents, which read as zeros.
+type blockSource interface {
+	offset(block int64) (off int64, present bool, err error)
+}
+
+// extentTable resolves blocks from the sorted extent list of an inode. One
+// lookup is a binary search, so a huge file needs no per-block map.
+type extentTable struct {
+	blockSize int64
+	extents   []Extent // sorted by logical block, initialized extents only
+}
+
+func (t *extentTable) offset(block int64) (int64, bool, error) {
+	i := sort.Search(len(t.extents), func(i int) bool {
+		return int64(t.extents[i].Block)+int64(t.extents[i].GetLen()) > block
+	})
+	if i == len(t.extents) {
+		return 0, false, nil
+	}
+	e := t.extents[i]
+	if block < int64(e.Block) {
+		return 0, false, nil
+	}
+	return (e.offset() + block - int64(e.Block)) * t.blockSize, true, nil
+}
+
+// indirectCacheSize is how many indirect blocks a block-addressed file keeps
+// while reading. Sequential reads touch an outer and an inner block.
+const indirectCacheSize = 4
+
+// blockAddressSource resolves a block-addressed inode (ext2, ext3, ext4
+// without extents) block by block, so memory stays constant instead of one
+// map entry per block.
+type blockAddressSource struct {
+	fs        *FileSystem
+	addr      BlockAddressing
+	blockSize int64
+
+	cacheAddr [indirectCacheSize]uint32
+	cacheData [indirectCacheSize][]byte
+	cacheNext int
+}
+
+func (s *blockAddressSource) block(blockAddr uint32) ([]byte, error) {
+	for i := range s.cacheAddr {
+		if s.cacheData[i] != nil && s.cacheAddr[i] == blockAddr {
+			return s.cacheData[i], nil
+		}
+	}
+	if err := s.fs.checkBlock(int64(blockAddr)); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, s.blockSize)
+	if _, err := s.fs.r.ReadAt(buf, int64(blockAddr)*s.blockSize); err != nil {
+		return nil, xerrors.Errorf("failed to read block %d: %w", blockAddr, err)
+	}
+	s.cacheAddr[s.cacheNext] = blockAddr
+	s.cacheData[s.cacheNext] = buf
+	s.cacheNext = (s.cacheNext + 1) % indirectCacheSize
+	return buf, nil
+}
+
+// entry returns one pointer of an indirect block, 0 for a hole or an index
+// outside the block.
+func (s *blockAddressSource) entry(blockAddr uint32, index int64) (uint32, error) {
+	perBlock := s.blockSize / 4
+	if blockAddr == 0 || index < 0 || index >= perBlock {
+		return 0, nil
+	}
+	buf, err := s.block(blockAddr)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(buf[index*4:]), nil
+}
+
+func (s *blockAddressSource) offset(block int64) (int64, bool, error) {
+	direct := int64(len(s.addr.DirectBlock))
+	if block < direct {
+		addr := s.addr.DirectBlock[block]
+		if addr == 0 {
+			return 0, false, nil
+		}
+		return int64(addr) * s.blockSize, true, nil
+	}
+
+	perBlock := s.blockSize / 4
+	blocksPerDouble := perBlock * perBlock
+	block -= direct
+
+	if block < perBlock {
+		addr, err := s.entry(s.addr.SingleIndirectBlock, block)
+		if err != nil || addr == 0 {
+			return 0, false, err
+		}
+		return int64(addr) * s.blockSize, true, nil
+	}
+	block -= perBlock
+
+	if block < blocksPerDouble {
+		outer, err := s.entry(s.addr.DoubleIndirectBlock, block/perBlock)
+		if err != nil || outer == 0 {
+			return 0, false, err
+		}
+		addr, err := s.entry(outer, block%perBlock)
+		if err != nil || addr == 0 {
+			return 0, false, err
+		}
+		return int64(addr) * s.blockSize, true, nil
+	}
+	block -= blocksPerDouble
+
+	outer, err := s.entry(s.addr.TripleIndirectBlock, block/(perBlock*perBlock))
+	if err != nil || outer == 0 {
+		return 0, false, err
+	}
+	middle, err := s.entry(outer, block/perBlock%perBlock)
+	if err != nil || middle == 0 {
+		return 0, false, err
+	}
+	addr, err := s.entry(middle, block%perBlock)
+	if err != nil || addr == 0 {
+		return 0, false, err
+	}
+	return int64(addr) * s.blockSize, true, nil
+}
 
 // FileInfo is implemented io/fs FileInfo interface
 type FileInfo struct {
@@ -120,54 +259,63 @@ func (f *File) Stat() (fs.FileInfo, error) {
 	return &f.FileInfo, nil
 }
 
-func (f *File) Read(p []byte) (n int, err error) {
-	if f.buffer == nil {
+// Read reads file content directly into p: one ReadAt per block, no
+// intermediate buffer and no copy. Holes and unwritten extents read as zeros.
+func (f *File) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if f.off >= f.size {
 		return 0, io.EOF
 	}
-	if f.buffer.Len() == 0 {
-		f.currentBlock++
-		if f.currentBlock*f.blockSize >= f.Size() {
-			f.buffer = nil
-			return 0, io.EOF
-		}
-	} else {
-		return f.buffer.Read(p)
+	if f.blockSize <= 0 {
+		return 0, xerrors.New("file has no block size")
 	}
 
-	offset, ok := f.table[f.currentBlock]
-	if !ok {
-		remaining := f.Size() - f.blockSize*f.currentBlock
-		if remaining < f.blockSize {
-			f.buffer.Write(make([]byte, remaining))
-		} else {
-			f.buffer.Write(make([]byte, f.blockSize))
+	n := 0
+	for n < len(p) && f.off < f.size {
+		block := f.off / f.blockSize
+		withinBlock := f.off % f.blockSize
+		chunk := int64(len(p) - n)
+		if rest := f.blockSize - withinBlock; chunk > rest {
+			chunk = rest
 		}
-	} else {
-		// Use ReadAt instead of Seek+Read so that Files opened from the same
-		// FileSystem can be read concurrently without racing on the shared offset.
-		b := make([]byte, f.blockSize)
-		rn, err := f.fs.r.ReadAt(b, offset)
-		if rn != len(b) {
-			if err == nil {
-				err = io.ErrUnexpectedEOF
+		if rest := f.size - f.off; chunk > rest {
+			chunk = rest
+		}
+		dst := p[n : n+int(chunk)]
+
+		offset, present, err := f.blocks.offset(block)
+		if err != nil {
+			return n, xerrors.Errorf("failed to locate block %d: %w", block, err)
+		}
+		if !present {
+			for i := range dst {
+				dst[i] = 0
 			}
-			return 0, xerrors.Errorf("failed to read block: actual(%d), expected(%d): %w", rn, len(b), err)
-		}
-		// io.ReaderAt may return io.EOF along with a full read at the end of the input.
-		if err != nil && !errors.Is(err, io.EOF) {
-			return 0, xerrors.Errorf("failed to read block: %w", err)
+		} else {
+			// ReadAt keeps Files of one FileSystem independent: no shared
+			// stream offset is touched, so they can be read concurrently.
+			rn, err := f.fs.r.ReadAt(dst, offset+withinBlock)
+			if rn != len(dst) {
+				if err == nil {
+					err = io.ErrUnexpectedEOF
+				}
+				return n, xerrors.Errorf("failed to read block %d: read %d of %d bytes: %w", block, rn, len(dst), err)
+			}
+			// io.ReaderAt may return io.EOF along with a full read at the end.
+			if err != nil && err != io.EOF {
+				return n, xerrors.Errorf("failed to read block %d: %w", block, err)
+			}
 		}
 
-		if f.Size()-f.blockSize*f.currentBlock < f.blockSize {
-			b = b[:f.Size()-f.blockSize*f.currentBlock]
-		}
-		n, err := f.buffer.Write(b)
-		if n != len(b) {
-			return 0, xerrors.Errorf("write buffer error: actual(%d), expected(%d)", n, len(b))
-		}
+		n += int(chunk)
+		f.off += chunk
 	}
-
-	return f.buffer.Read(p)
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
 }
 
 func (f *File) Close() error {

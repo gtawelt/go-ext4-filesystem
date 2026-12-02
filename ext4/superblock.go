@@ -1,5 +1,7 @@
 package ext4
 
+import "golang.org/x/xerrors"
+
 // Superblock is ref https://ext4.wiki.kernel.org/index.php/Ext4_Disk_Layout
 
 type Superblock struct {
@@ -210,18 +212,30 @@ func (sb *Superblock) GetBlockCount() int64 {
 }
 
 func (sb *Superblock) GetGroupDescriptorTableCount() uint32 {
+	if sb.BlockPerGroup == 0 {
+		return 0
+	}
 	blockCount := sb.GetBlockCount() - int64(sb.FirstDataBlock)
-	return uint32((blockCount + int64(sb.BlockPerGroup) - 1) / int64(sb.BlockPerGroup))
+	if blockCount <= 0 {
+		return 0
+	}
+	groups := (blockCount + int64(sb.BlockPerGroup) - 1) / int64(sb.BlockPerGroup)
+	if groups > 1<<32-1 {
+		// Not a real file system; validate() rejects the count against the
+		// volume. Clamp instead of wrapping into a small, valid-looking value.
+		return 1<<32 - 1
+	}
+	return uint32(groups) // #nosec G115 -- clamped above
 }
 
 func (sb *Superblock) GetGroupDescriptorCount() uint32 {
 	ngroups := int64(sb.GetGroupDescriptorTableCount())
-	var descSize int64 = 32
-	if sb.FeatureInCompat64bit() {
-		descSize = 64
-	}
 	blockSize := sb.GetBlockSize()
-	return uint32((ngroups*descSize + blockSize - 1) / blockSize)
+	count := (ngroups*sb.DescSizeBytes() + blockSize - 1) / blockSize
+	if count > 1<<32-1 {
+		return 1<<32 - 1
+	}
+	return uint32(count) // #nosec G115 -- clamped above
 }
 
 func (sb *Superblock) GetBlockSize() int64 {
@@ -230,4 +244,101 @@ func (sb *Superblock) GetBlockSize() int64 {
 
 func (sb *Superblock) GetGroupsPerFlex() int64 {
 	return 1 << sb.LogGroupPerFlex
+}
+
+// DescSizeBytes is the on-disk size of one group descriptor.
+func (sb *Superblock) DescSizeBytes() int64 {
+	if sb.FeatureInCompat64bit() {
+		return 64
+	}
+	return 32
+}
+
+// EffectiveInodeSize is the on-disk inode size. Revision 0 file systems
+// (ext2) have no i_inode_size field; there the inodes are 128 bytes.
+func (sb *Superblock) EffectiveInodeSize() int64 {
+	if sb.InodeSize == 0 && sb.RevLevel == 0 {
+		return minInodeSize
+	}
+	return int64(sb.InodeSize)
+}
+
+// validate rejects superblocks that would make the reader divide by zero,
+// allocate without bound or misread the layout. A guest file system comes
+// from a backup image that may be corrupt or crafted.
+func (sb *Superblock) validate(volumeSize int64) error {
+	if sb.Magic != 0xEF53 {
+		return xerrors.Errorf("unexpected ext4 magic %#x", sb.Magic)
+	}
+	if sb.LogBlockSize > maxBlockSizeLog {
+		return xerrors.Errorf("ext4 block size 1024<<%d exceeds 64 KiB", sb.LogBlockSize)
+	}
+	blockSize := sb.GetBlockSize()
+
+	if sb.BlockPerGroup == 0 || sb.InodePerGroup == 0 {
+		return xerrors.Errorf("invalid super block: blocks per group %d, inodes per group %d",
+			sb.BlockPerGroup, sb.InodePerGroup)
+	}
+	// Both bitmaps describe one block, so a group cannot be larger.
+	if int64(sb.BlockPerGroup) > blockSize*8 {
+		return xerrors.Errorf("ext4 superblock: %d blocks per group do not fit a %d byte bitmap",
+			sb.BlockPerGroup, blockSize)
+	}
+	if int64(sb.InodePerGroup) > blockSize*8 {
+		return xerrors.Errorf("ext4 superblock: %d inodes per group do not fit a %d byte bitmap",
+			sb.InodePerGroup, blockSize)
+	}
+	if sb.RevLevel > 0 && (sb.InodeSize < minInodeSize || int64(sb.InodeSize) > blockSize) {
+		return xerrors.Errorf("ext4 superblock: implausible inode size %d for %d byte blocks",
+			sb.InodeSize, blockSize)
+	}
+	if sb.InodeCount == 0 {
+		return xerrors.New("ext4 superblock names no inodes")
+	}
+	blockCount := sb.GetBlockCount()
+	if blockCount <= 0 {
+		return xerrors.Errorf("ext4 superblock names %d blocks", blockCount)
+	}
+	if int64(sb.FirstDataBlock) >= blockCount {
+		return xerrors.Errorf("ext4 superblock: first data block %d beyond the last block %d",
+			sb.FirstDataBlock, blockCount)
+	}
+	groups := int64(sb.GetGroupDescriptorTableCount())
+	if groups <= 0 {
+		return xerrors.New("ext4 superblock names no block groups")
+	}
+
+	// The layouts below are read with fixed assumptions; refuse file systems
+	// that store their data differently instead of returning wrong content.
+	if sb.FeatureRoCompatBigalloc() {
+		return xerrors.New("bigalloc file systems are not supported")
+	}
+	if sb.FeatureIncompatInlineData() {
+		return xerrors.New("file systems with inline data are not supported")
+	}
+	if sb.FeatureIncompatCompression() {
+		return xerrors.New("compressed file systems are not supported")
+	}
+	if sb.FeatureIncompatJournalDev() {
+		return xerrors.New("an external journal device is not a file system")
+	}
+
+	if volumeSize > 0 {
+		// Every block the superblock names has to fit in the volume (the
+		// last one may be cut off), and the group descriptor table with it.
+		if blockCount*blockSize > volumeSize+blockSize {
+			return xerrors.Errorf("ext4 superblock names %d blocks of %d bytes, the volume holds %d bytes",
+				blockCount, blockSize, volumeSize)
+		}
+		gdtOffset := (int64(sb.FirstDataBlock) + 1) * blockSize
+		if gdtOffset >= volumeSize {
+			return xerrors.Errorf("ext4 group descriptor table at offset %#x is outside the volume (%d bytes)",
+				gdtOffset, volumeSize)
+		}
+		if groups*sb.DescSizeBytes() > volumeSize-gdtOffset {
+			return xerrors.Errorf("ext4 group descriptor table of %d groups is outside the volume",
+				groups)
+		}
+	}
+	return nil
 }

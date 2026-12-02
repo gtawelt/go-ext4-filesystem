@@ -49,3 +49,23 @@ func main() {
 }
 
 ```
+
+## Behaviour
+
+- Read-only: the reader never writes to the volume.
+- Symbolic links are followed, also on intermediate path components
+  (`/lib` -> `usr/lib` works). `Lstat` and `ReadLink` do not follow the last
+  component.
+- Sparse files and unwritten extents read as zeros.
+- `NewFS` validates the super block against the volume (block size, inode
+  size, block group counts, group descriptor table) and refuses layouts that
+  would be read incorrectly: bigalloc, inline data, compressed file systems
+  and external journal devices.
+- Extent trees, hash-tree directories and directory entries are parsed with
+  explicit bounds, so a corrupt or crafted image yields an error instead of a
+  panic, an endless loop or an unbounded allocation.
+- `NewFS` without a cache installs a bounded inode cache and a bounded
+  directory cache; both are safe for concurrent readers, and files opened
+  from one file system can be read from several goroutines.
+- A file keeps only its extent list (extent based files) or a few indirect
+  blocks (ext2/3 block addressing) in memory, not one map entry per block.

@@ -2,7 +2,6 @@ package ext4
 
 import (
 	"bytes"
-	"encoding/binary"
 	"io"
 	"sort"
 
@@ -18,7 +17,7 @@ Ext4 Block Layout
 +-----------------+------------------+-------------------+---------------------+-------------------+--------------+-------------+------------------+
 | 1024 bytes      | 1 block	         | many blocks       | many blocks         | 1 block           | 1 block      | many blocks | many more blocks |
 +-----------------+------------------+-------------------+---------------------+-------------------+--------------+-------------+------------------+
-*/
+|*/
 
 const (
 	// extentDepthRoot indicates no parent depth to validate against.
@@ -31,14 +30,44 @@ var (
 
 func Check(r io.Reader) bool {
 	_, err := parseSuperBlock(r)
-	if err != nil {
-		return false
+	return err == nil
+}
+
+// maxBlocks is the number of whole blocks the volume holds. Block numbers
+// beyond it are rejected before reading, so a corrupt inode cannot make the
+// reader jump outside the image.
+func (ext4 *FileSystem) maxBlocks() int64 {
+	blockSize := ext4.sb.GetBlockSize()
+	if blockSize <= 0 || ext4.r == nil {
+		return 0
 	}
-	return true
+	return ext4.r.Size() / blockSize
+}
+
+// checkBlock rejects block numbers outside the volume.
+func (ext4 *FileSystem) checkBlock(block int64) error {
+	if block < 0 || block > ext4.maxBlocks() {
+		return xerrors.Errorf("block %d is outside the volume (%d blocks)", block, ext4.maxBlocks())
+	}
+	return nil
+}
+
+// extentBudget bounds one extent tree walk: at most as many nodes and extents
+// as the volume has blocks, and never more than maxExtentNodes.
+func (ext4 *FileSystem) extentBudget() int64 {
+	budget := ext4.maxBlocks() + 16
+	if budget > maxExtentNodes {
+		budget = maxExtentNodes
+	}
+	if budget < 16 {
+		budget = 16
+	}
+	return budget
 }
 
 func (ext4 *FileSystem) Extents(inode *Inode) ([]Extent, error) {
-	extents, err := ext4.extents(inode.BlockOrExtents[:], nil, extentDepthRoot)
+	budget := ext4.extentBudget()
+	extents, err := ext4.walkExtents(inode.BlockOrExtents[:], nil, nil, extentDepthRoot, &budget)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to get extents: %w", err)
 	}
@@ -49,89 +78,119 @@ func (ext4 *FileSystem) Extents(inode *Inode) ([]Extent, error) {
 }
 
 func (sb Superblock) getGroupDescriptor(r io.SectionReader) ([]GroupDescriptor, error) {
-	_, err := r.Seek(int64(sb.FirstDataBlock+1)*sb.GetBlockSize(), 0)
-	if err != nil {
-		return nil, xerrors.Errorf("failed to seek Group Descriptor offset: %w", err)
+	count := int64(sb.GetGroupDescriptorTableCount())
+	if count <= 0 {
+		return nil, xerrors.New("ext4 superblock names no block groups")
+	}
+	blockSize := sb.GetBlockSize()
+	if blockSize <= 0 {
+		return nil, xerrors.Errorf("invalid block size for log block size %d", sb.LogBlockSize)
+	}
+	descSize := sb.DescSizeBytes()
+	offset := (int64(sb.FirstDataBlock) + 1) * blockSize
+	need := count * descSize
+	if offset < 0 || offset > r.Size() || need > r.Size()-offset {
+		return nil, xerrors.Errorf("group descriptor table of %d groups at offset %#x is outside the volume (%d bytes)",
+			count, offset, r.Size())
 	}
 
-	GroupDescriptorSize := int(sb.GetGroupDescriptorTableCount()) * 32
-	if sb.FeatureInCompat64bit() {
-		GroupDescriptorSize = int(sb.GetGroupDescriptorTableCount()) * 64
+	buf := make([]byte, need)
+	if _, err := r.ReadAt(buf, offset); err != nil {
+		return nil, xerrors.Errorf("failed to read group descriptors: %w", err)
 	}
 
-	count := divWithRoundUp(GroupDescriptorSize, SectorSize)
-	if err != nil {
-		return nil, xerrors.Errorf("failed to div: %w", err)
+	wide := descSize == 64
+	gds := make([]GroupDescriptor, 0, count)
+	for i := int64(0); i < count; i++ {
+		gds = append(gds, parseGroupDescriptor(buf[i*descSize:(i+1)*descSize], wide))
 	}
-	buf, err := readBlock(&r, int64(count)*SectorSize)
-	if err != nil {
-		return nil, xerrors.Errorf("failed to read group descriptor: %w", err)
-	}
-	var gds []GroupDescriptor
-	for i := uint32(0); i < sb.GetGroupDescriptorTableCount(); i++ {
-		var gd GroupDescriptor
-		if sb.FeatureInCompat64bit() {
-			err = binary.Read(buf, binary.LittleEndian, &gd)
-			if err != nil {
-				return nil, xerrors.Errorf("failed to parse 64 bit group descriptor: %w", err)
-			}
-		} else {
-			err = binary.Read(buf, binary.LittleEndian, &gd.GroupDescriptor32)
-			if err != nil {
-				return nil, xerrors.Errorf("failed to parse 32 bit group descriptor: %w", err)
-			}
-		}
-		gds = append(gds, gd)
-	}
-
 	return gds, nil
 }
 
 func (ext4 *FileSystem) getInode(inodeAddress int64) (*Inode, error) {
-	c, ok := ext4.cache.Get(inodeCacheKey(inodeAddress))
-	if ok {
-		i, ok := c.(Inode)
-		if ok {
-			return &i, nil
+	if inodeAddress < 1 {
+		return nil, xerrors.Errorf("invalid inode number %d: %w", inodeAddress, ErrInodeNotFound)
+	}
+	if ext4.sb.InodeCount > 0 && inodeAddress > int64(ext4.sb.InodeCount) {
+		return nil, xerrors.Errorf("inode %d beyond the %d inodes of the file system: %w",
+			inodeAddress, ext4.sb.InodeCount, ErrInodeNotFound)
+	}
+
+	if ext4.cache != nil {
+		if c, ok := ext4.cache.Get(inodeCacheKey(inodeAddress)); ok {
+			if i, ok := c.(Inode); ok {
+				return &i, nil
+			}
 		}
 	}
 
-	bgdIndex := (inodeAddress - 1) / int64(ext4.sb.InodePerGroup)
+	inodePerGroup := int64(ext4.sb.InodePerGroup)
+	if inodePerGroup <= 0 {
+		return nil, xerrors.Errorf("invalid inodes per group %d", inodePerGroup)
+	}
+	bgdIndex := (inodeAddress - 1) / inodePerGroup
 	if bgdIndex >= int64(len(ext4.gds)) {
 		log.Logger.Debugf("inodeAddress: %d, InodePerGroup: %d, bgdIndex: %d", inodeAddress, ext4.sb.InodePerGroup, bgdIndex)
 		return nil, xerrors.Errorf("failed to get inode: bgdIndex is out of range bgdIndex: %d len(ext4.gds): %d", bgdIndex, len(ext4.gds))
 	}
-	bgd := ext4.gds[bgdIndex]
-	index := (inodeAddress - 1) % int64(ext4.sb.InodePerGroup)
-	physicalOffset := bgd.GetInodeTableLoc(ext4.sb.FeatureInCompat64bit())*ext4.sb.GetBlockSize() + index*int64(ext4.sb.InodeSize)
+	bgd := &ext4.gds[bgdIndex]
+	index := (inodeAddress - 1) % inodePerGroup
 
-	inodeStructSize := int64(binary.Size(Inode{}))
-	buf := make([]byte, inodeStructSize)
-
-	// Read only the on-disk inode size; for ext2/ext3 (InodeSize=128)
-	// the remaining bytes stay zero, giving safe defaults for extended fields.
-	readSize := inodeStructSize
-	if int64(ext4.sb.InodeSize) < readSize {
-		readSize = int64(ext4.sb.InodeSize)
+	blockSize := ext4.sb.GetBlockSize()
+	if blockSize <= 0 {
+		return nil, xerrors.Errorf("invalid block size for log block size %d", ext4.sb.LogBlockSize)
 	}
-	_, err := ext4.r.ReadAt(buf[:readSize], physicalOffset)
-	if err != nil {
+	inodeTable := bgd.GetInodeTableLoc(ext4.sb.FeatureInCompat64bit())
+	if inodeTable < 0 || inodeTable > ext4.maxBlocks() {
+		return nil, xerrors.Errorf("inode table block %d is outside the volume (%d blocks)", inodeTable, ext4.maxBlocks())
+	}
+
+	inodeSize := ext4.sb.EffectiveInodeSize()
+	if inodeSize < minInodeSize || inodeSize > inodeMaxSize {
+		inodeSize = inodeMaxSize
+	}
+	// Read only the on-disk inode size; for ext2/ext3 (128 bytes)
+	// the remaining bytes stay zero, giving safe defaults for extended fields.
+	readSize := inodeMaxSize
+	if int64(readSize) > inodeSize {
+		readSize = int(inodeSize)
+	}
+	physicalOffset := inodeTable*blockSize + index*inodeSize
+	if physicalOffset < 0 || int64(readSize) > ext4.r.Size()-physicalOffset {
+		return nil, xerrors.Errorf("inode %d at offset %#x is outside the volume (%d bytes)",
+			inodeAddress, physicalOffset, ext4.r.Size())
+	}
+
+	buf := make([]byte, readSize)
+	if _, err := ext4.r.ReadAt(buf, physicalOffset); err != nil {
 		return nil, xerrors.Errorf("failed to read inode: %w", err)
 	}
-
-	inode := Inode{}
-	if err := binary.Read(bytes.NewReader(buf), binary.LittleEndian, &inode); err != nil {
-		return nil, xerrors.Errorf("failed to read binary: %w", err)
+	inode, err := parseInode(buf)
+	if err != nil {
+		return nil, xerrors.Errorf("failed to parse inode %d: %w", inodeAddress, err)
+	}
+	if inode.GetSize() < 0 {
+		return nil, xerrors.Errorf("inode %d has an invalid size %d", inodeAddress, inode.GetSize())
 	}
 
-	ext4.cache.Add(inodeCacheKey(inodeAddress), inode)
+	if ext4.cache != nil {
+		ext4.cache.Add(inodeCacheKey(inodeAddress), inode)
+	}
 	return &inode, nil
 }
 
+// extents walks an extent tree. It is the entry point used by the tests; the
+// recursion goes through walkExtents and shares one node budget.
 func (ext4 *FileSystem) extents(b []byte, extents []Extent, expectedDepth int) ([]Extent, error) {
-	extentReader := bytes.NewReader(b)
-	extentHeader := &ExtentHeader{}
-	err := binary.Read(extentReader, binary.LittleEndian, extentHeader)
+	budget := ext4.extentBudget()
+	return ext4.walkExtents(b, nil, extents, expectedDepth, &budget)
+}
+
+// walkExtents parses one extent node and, for internal nodes, its children.
+// scratch is reused for every node read, so a deep tree does not allocate one
+// block buffer per node.
+func (ext4 *FileSystem) walkExtents(b, scratch []byte, extents []Extent, expectedDepth int, budget *int64) ([]Extent, error) {
+	extentHeader, err := parseExtentHeader(b)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to parse extent header: %w", err)
 	}
@@ -140,8 +199,8 @@ func (ext4 *FileSystem) extents(b []byte, extents []Extent, expectedDepth int) (
 		return nil, xerrors.Errorf("invalid extent header magic: %#x", extentHeader.Magic)
 	}
 
-	if extentHeader.Depth > 5 {
-		return nil, xerrors.Errorf("extent tree depth %d exceeds maximum of 5", extentHeader.Depth)
+	if extentHeader.Depth > maxExtentDepth {
+		return nil, xerrors.Errorf("extent tree depth %d exceeds maximum of %d", extentHeader.Depth, maxExtentDepth)
 	}
 
 	if expectedDepth >= 0 && int(extentHeader.Depth) != expectedDepth {
@@ -152,33 +211,57 @@ func (ext4 *FileSystem) extents(b []byte, extents []Extent, expectedDepth int) (
 		return nil, xerrors.Errorf("extent header entries (%d) exceeds max (%d)", extentHeader.Entries, extentHeader.Max)
 	}
 
+	bodyEnd := int64(extentHeaderSize) + int64(extentHeader.Entries)*extentEntrySize
+	if int64(len(b)) < bodyEnd {
+		return nil, xerrors.Errorf("extent node names %d entries, the node holds %d bytes",
+			extentHeader.Entries, len(b))
+	}
+
+	if *budget--; *budget < 0 {
+		return nil, xerrors.New("extent tree larger than the volume")
+	}
+
 	if extentHeader.Depth == 0 {
 		for entry := uint16(0); entry < extentHeader.Entries; entry++ {
-			var extent Extent
-			err := binary.Read(extentReader, binary.LittleEndian, &extent)
-			if err != nil {
-				return nil, xerrors.Errorf("failed to read leaf node extent: %w", err)
+			off := int64(extentHeaderSize) + int64(entry)*extentEntrySize
+			extent := parseExtent(b[off:])
+			if extent.GetLen() > 0 {
+				if err := ext4.checkBlock(extent.offset()); err != nil {
+					return nil, err
+				}
 			}
 			extents = append(extents, extent)
+			if *budget--; *budget < 0 {
+				return nil, xerrors.New("extent tree larger than the volume")
+			}
 		}
-	} else {
-		for i := uint16(0); i < extentHeader.Entries; i++ {
-			var extent ExtentInternal
-			err := binary.Read(extentReader, binary.LittleEndian, &extent)
-			if err != nil {
-				return nil, xerrors.Errorf("failed to read internal extent: %w", err)
-			}
-			b := make([]byte, ext4.sb.GetBlockSize())
-			physBlock := int64(extent.LeafHigh)<<32 | int64(extent.LeafLow)
-			_, err = ext4.r.ReadAt(b, physBlock*ext4.sb.GetBlockSize())
-			if err != nil {
-				return nil, xerrors.Errorf("failed to read leaf node extent: %w", err)
-			}
+		return extents, nil
+	}
 
-			extents, err = ext4.extents(b, extents, int(extentHeader.Depth)-1)
-			if err != nil {
-				return nil, xerrors.Errorf("failed to get extents: %w", err)
-			}
+	// Collect child node numbers first: the child reads below reuse scratch,
+	// which would otherwise overwrite this node while it still needs it.
+	children := make([]int64, 0, extentHeader.Entries)
+	for i := uint16(0); i < extentHeader.Entries; i++ {
+		off := int64(extentHeaderSize) + int64(i)*extentEntrySize
+		internal := parseExtentInternal(b[off:])
+		child := int64(internal.LeafHigh)<<32 | int64(internal.LeafLow)
+		if child <= 0 || child > ext4.maxBlocks() {
+			return nil, xerrors.Errorf("extent tree node %d is outside the volume (%d blocks)", child, ext4.maxBlocks())
+		}
+		children = append(children, child)
+	}
+
+	blockSize := ext4.sb.GetBlockSize()
+	if scratch == nil || int64(len(scratch)) < blockSize {
+		scratch = make([]byte, blockSize)
+	}
+	for _, child := range children {
+		if _, err := ext4.r.ReadAt(scratch, child*blockSize); err != nil {
+			return nil, xerrors.Errorf("failed to read extent node %d: %w", child, err)
+		}
+		extents, err = ext4.walkExtents(scratch[:blockSize], scratch, extents, int(extentHeader.Depth)-1, budget)
+		if err != nil {
+			return nil, xerrors.Errorf("failed to get extents: %w", err)
 		}
 	}
 	return extents, nil
@@ -188,24 +271,15 @@ func (e *Extent) offset() int64 {
 	return int64(e.StartHi)<<32 | int64(e.StartLo)
 }
 
-func divWithRoundUp(a int, b int) int {
-	n := a / b
-	if a%b != 0 {
-		return n + 1
-	}
-	return n
-}
-
+// readBlock reads exactly size bytes. It is used for the super block, so it
+// allocates one buffer and does not copy sector by sector.
 func readBlock(r io.Reader, size int64) (*bytes.Buffer, error) {
-	buf := bytes.NewBuffer(nil)
-	for i := int64(0); i < size/SectorSize; i++ {
-		n, err := io.CopyN(buf, r, SectorSize)
-		if err != nil {
-			return nil, xerrors.Errorf("failed to read block: %w", err)
-		}
-		if n != SectorSize {
-			return nil, xerrors.New("failed to read sector")
-		}
+	if size < 0 || size > 1<<24 {
+		return nil, xerrors.Errorf("implausible block read of %d bytes", size)
 	}
-	return buf, nil
+	buf := make([]byte, size)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, xerrors.Errorf("failed to read block: %w", err)
+	}
+	return bytes.NewBuffer(buf), nil
 }

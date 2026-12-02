@@ -21,12 +21,10 @@ func newTestFile(image []byte, blockSize int64, fileSize int64, table dataTable)
 			name:  "test",
 			inode: inode,
 		},
-		fs:           fs,
-		currentBlock: -1,
-		buffer:       bytes.NewBuffer(nil),
-		blockSize:    blockSize,
-		table:        table,
-		size:         fileSize,
+		fs:        fs,
+		blockSize: blockSize,
+		blocks:    table,
+		size:      fileSize,
 	}
 }
 

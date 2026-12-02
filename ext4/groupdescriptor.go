@@ -1,5 +1,7 @@
 package ext4
 
+import "encoding/binary"
+
 // GroupDescriptor32 is 32 byte
 type GroupDescriptor32 struct {
 	BlockBitmapLo     uint32 `struc:"uint32,little"`
@@ -30,6 +32,43 @@ type GroupDescriptor struct {
 	BlockBitmapCsumHi uint16 `struc:"uint16,little"`
 	InodeBitmapCsumHi uint16 `struc:"uint16,little"`
 	Reserved          uint32 `struc:"uint32,little"`
+}
+
+// parseGroupDescriptor decodes one 32 or 64 byte descriptor.
+func parseGroupDescriptor(b []byte, wide bool) GroupDescriptor {
+	var gd GroupDescriptor
+	le := binary.LittleEndian
+	if len(b) < 32 {
+		return gd
+	}
+	gd.BlockBitmapLo = le.Uint32(b[0x00:])
+	gd.InodeBitmapLo = le.Uint32(b[0x04:])
+	gd.InodeTableLo = le.Uint32(b[0x08:])
+	gd.FreeBlocksCountLo = le.Uint16(b[0x0c:])
+	gd.FreeInodesCountLo = le.Uint16(b[0x0e:])
+	gd.UsedDirsCountLo = le.Uint16(b[0x10:])
+	gd.Flags = le.Uint16(b[0x12:])
+	gd.ExcludeBitmapLo = le.Uint32(b[0x14:])
+	gd.BlockBitmapCsumLo = le.Uint16(b[0x18:])
+	gd.InodeBitmapCsumLo = le.Uint16(b[0x1a:])
+	gd.ItableUnusedLo = le.Uint16(b[0x1c:])
+	gd.Checksum = le.Uint16(b[0x1e:])
+
+	if !wide || len(b) < 64 {
+		return gd
+	}
+	gd.BlockBitmapHi = le.Uint32(b[0x20:])
+	gd.InodeBitmapHi = le.Uint32(b[0x24:])
+	gd.InodeTableHi = le.Uint32(b[0x28:])
+	gd.FreeBlocksCountHi = le.Uint16(b[0x2c:])
+	gd.FreeInodesCountHi = le.Uint16(b[0x2e:])
+	gd.UsedDirsCountHi = le.Uint16(b[0x30:])
+	gd.ItableUnusedHi = le.Uint16(b[0x32:])
+	gd.ExcludeBitmapHi = le.Uint32(b[0x34:])
+	gd.BlockBitmapCsumHi = le.Uint16(b[0x38:])
+	gd.InodeBitmapCsumHi = le.Uint16(b[0x3a:])
+	gd.Reserved = le.Uint32(b[0x3c:])
+	return gd
 }
 
 // GetInodeBitmapLoc is ...

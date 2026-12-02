@@ -6,8 +6,36 @@ const (
 	GroupZeroPadding = 0x400
 	rootInodeNumber  = 2
 
-	INDEX_FL                        = 0x00001000
-	EXTENTS_FL                      = 0x00080000
+	// maxBlockSizeLog is the largest block size ext4 allows: 1024<<6 = 64 KiB.
+	maxBlockSizeLog = 6
+	// minInodeSize is the smallest on-disk inode (ext2 revision 0).
+	minInodeSize = 128
+	// maxExtentDepth is the deepest extent tree the kernel allows.
+	maxExtentDepth = 5
+	// maxSymlinkDepth bounds chains of symbolic links, like MAXSYMLINKS.
+	maxSymlinkDepth = 40
+	// maxDirEntries bounds one directory listing. A crafted directory that
+	// chains every entry into another block must not exhaust memory; real
+	// directories stay far below this.
+	maxDirEntries = 1 << 20
+	// maxExtentNodes bounds the nodes and extents one extent tree walk may
+	// visit. A crafted tree can point many internal nodes at one block.
+	maxExtentNodes = 1 << 22
+
+	// size and type masks of the on-disk inode.
+	FileTypeMask = 0xF000
+
+	INDEX_FL       = 0x00001000
+	EXTENTS_FL     = 0x00080000
+	INLINE_DATA_FL = 0x10000000
+
+	// on-disk sizes of the structures parsed by hand.
+	inodeCoreSize     = 128
+	inodeMaxSize      = 256
+	extentHeaderSize  = 12
+	extentEntrySize   = 12
+	dirEntryHeaderLen = 8
+
 	FEATURE_COMPAT_DIR_PREALLOC     = 0x0001
 	FEATURE_COMPAT_IMAGIC_INODES    = 0x0002
 	FEATURE_COMPAT_HAS_JOURNAL      = 0x0004
@@ -46,7 +74,6 @@ const (
 
 // File types (upper 4 bits of i_mode)
 const (
-	FileTypeMask        = 0xF000
 	FileTypeSocket      = 0xC000
 	FileTypeSymlink     = 0xA000
 	FileTypeRegular     = 0x8000

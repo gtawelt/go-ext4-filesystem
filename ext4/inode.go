@@ -1,7 +1,6 @@
 package ext4
 
 import (
-	"bytes"
 	"encoding/binary"
 
 	"golang.org/x/xerrors"
@@ -139,6 +138,12 @@ func (i *Inode) UsesDirectoryHashTree() bool {
 	return (i.Flags & INDEX_FL) != 0
 }
 
+// UsesInlineData reports whether small file content is stored inside i_block
+// (FEATURE_INCOMPAT_INLINE_DATA); this reader does not decode it.
+func (i *Inode) UsesInlineData() bool {
+	return (i.Flags & INLINE_DATA_FL) != 0
+}
+
 // GetSize is get inode file size
 func (i *Inode) GetSize() int64 {
 	return (int64(i.SizeHigh) << 32) | int64(i.SizeLo)
@@ -150,6 +155,9 @@ func (i *Inode) GetSize() int64 {
 func readIndirectBlockPointers(ext4 *FileSystem, blockAddr uint32, remaining int64) ([]uint32, error) {
 	blockSize := ext4.sb.GetBlockSize()
 	buf := make([]byte, blockSize)
+	if err := ext4.checkBlock(int64(blockAddr)); err != nil {
+		return nil, err
+	}
 	_, err := ext4.r.ReadAt(buf, int64(blockAddr)*blockSize)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to read indirect block at %#x: %w", blockAddr, err)
@@ -243,16 +251,20 @@ func resolveTripleIndirectBlockAddress(ext4 *FileSystem, blockAddr uint32, remai
 
 func (i *Inode) GetBlockAddresses(ext4 *FileSystem) ([]uint32, error) {
 	blockSize := ext4.sb.GetBlockSize()
-	totalBlocks := (i.GetSize() + blockSize - 1) / blockSize
+	size := i.GetSize()
+	if size < 0 {
+		return nil, xerrors.Errorf("inode size %d is invalid", size)
+	}
+	totalBlocks := (size + blockSize - 1) / blockSize
 	if totalBlocks == 0 {
 		return nil, nil
 	}
-
-	addresses := BlockAddressing{}
-	err := binary.Read(bytes.NewReader(i.BlockOrExtents[:]), binary.LittleEndian, &addresses)
-	if err != nil {
-		return nil, xerrors.Errorf("failed to read block addressing: %w", err)
+	if maxBlocks := ext4.maxBlocks() + 16; totalBlocks > maxBlocks {
+		return nil, xerrors.Errorf("inode names %d blocks of %d bytes, the volume holds at most %d",
+			totalBlocks, blockSize, maxBlocks)
 	}
+
+	addresses := parseBlockAddressing(i)
 
 	blockAddresses := make([]uint32, 0, totalBlocks)
 

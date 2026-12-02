@@ -1110,17 +1110,17 @@ func TestFileFromBlockSkipsZeroAddresses(t *testing.T) {
 		t.Fatalf("fileFromBlock failed: %v", err)
 	}
 
-	// Block 0 (physical 10) should be in table
-	if _, ok := f.table[0]; !ok {
-		t.Error("block 0 should be in data table")
+	// Block 0 (physical 10) must be mapped
+	if _, ok, _ := f.blocks.offset(0); !ok {
+		t.Error("block 0 should be mapped")
 	}
-	// Block 1 (hole) should NOT be in table
-	if _, ok := f.table[1]; ok {
-		t.Error("block 1 (hole) should not be in data table")
+	// Block 1 (hole) must not be mapped
+	if _, ok, _ := f.blocks.offset(1); ok {
+		t.Error("block 1 (hole) should not be mapped")
 	}
-	// Block 2 (physical 12) should be in table
-	if _, ok := f.table[2]; !ok {
-		t.Error("block 2 should be in data table")
+	// Block 2 (physical 12) must be mapped
+	if _, ok, _ := f.blocks.offset(2); !ok {
+		t.Error("block 2 should be mapped")
 	}
 
 	// Read block 0 — should be 0xAA

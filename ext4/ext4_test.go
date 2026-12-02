@@ -37,8 +37,10 @@ func TestExtents_InternalNodeUsesFullBlockSize(t *testing.T) {
 	}
 	copy(leafBuf, leafWriter.Bytes())
 
-	// Build the image: block 0 is unused, block 1 is the leaf node
-	imageSize := blockSize * 2
+	// Build the image: block 0 is unused, block 1 is the leaf node.
+	// The leaf extents point at physical blocks 100+, so the image must hold
+	// them: the reader rejects block numbers outside the volume.
+	imageSize := blockSize * 200
 	image := make([]byte, imageSize)
 	copy(image[blockSize:], leafBuf)
 
