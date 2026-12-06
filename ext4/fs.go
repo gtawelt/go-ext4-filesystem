@@ -31,6 +31,8 @@ type FileSystem struct {
 
 	// cache stores parsed inodes; nil disables caching (see getInode).
 	cache Cache[string, any]
+	// inodes is the default cache, used when the caller passed none.
+	inodes *inodeCache
 	// dirs caches parsed directory listings; nil disables caching.
 	dirs *dirCache
 }
@@ -87,15 +89,17 @@ func NewFS(r io.SectionReader, cache Cache[string, any]) (*FileSystem, error) {
 		return nil, xerrors.Errorf("failed to get group Descriptor: %w", err)
 	}
 
+	var inodes *inodeCache
 	if cache == nil {
-		cache = newLRUCache(defaultInodeCacheSize)
+		inodes = newInodeCache(defaultInodeCacheSize)
 	}
 	fs := &FileSystem{
-		r:     &r,
-		sb:    sb,
-		gds:   gds,
-		cache: cache,
-		dirs:  newDirCache(defaultDirCacheEntries),
+		inodes: inodes,
+		r:      &r,
+		sb:     sb,
+		gds:    gds,
+		cache:  cache,
+		dirs:   newDirCache(defaultDirCacheEntries),
 	}
 	return fs, nil
 }
