@@ -165,3 +165,57 @@ func (c *dirCache) Add(ino int64, entries []DirectoryEntry2) {
 		c.entries -= len(item.entries)
 	}
 }
+
+// inodeCache is the default inode cache: an LRU keyed by inode number that
+// stores shared, immutable *Inode values. Compared with the string-keyed
+// Cache interface it needs no key formatting and no per-hit copies.
+type inodeCache struct {
+	mu    sync.Mutex
+	max   int
+	order *list.List
+	items map[int64]*list.Element
+}
+
+type inodeCacheItem struct {
+	ino   int64
+	inode *Inode
+}
+
+func newInodeCache(max int) *inodeCache {
+	if max < 1 {
+		max = 1
+	}
+	return &inodeCache{max: max, order: list.New(), items: make(map[int64]*list.Element, max)}
+}
+
+func (c *inodeCache) Get(ino int64) (*Inode, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[ino]
+	if !ok {
+		return nil, false
+	}
+	c.order.MoveToFront(el)
+	return el.Value.(*inodeCacheItem).inode, true
+}
+
+func (c *inodeCache) Add(ino int64, inode *Inode) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[ino]; ok {
+		el.Value.(*inodeCacheItem).inode = inode
+		c.order.MoveToFront(el)
+		return
+	}
+	if c.order.Len() >= c.max {
+		// Recycle the oldest element instead of allocating a new one.
+		el := c.order.Back()
+		item := el.Value.(*inodeCacheItem)
+		delete(c.items, item.ino)
+		item.ino, item.inode = ino, inode
+		c.order.MoveToFront(el)
+		c.items[ino] = el
+		return
+	}
+	c.items[ino] = c.order.PushFront(&inodeCacheItem{ino: ino, inode: inode})
+}

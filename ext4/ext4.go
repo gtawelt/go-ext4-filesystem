@@ -116,9 +116,16 @@ func (ext4 *FileSystem) getInode(inodeAddress int64) (*Inode, error) {
 			inodeAddress, ext4.sb.InodeCount, ErrInodeNotFound)
 	}
 
-	if ext4.cache != nil {
+	if ext4.inodes != nil {
+		if in, ok := ext4.inodes.Get(inodeAddress); ok {
+			return in, nil
+		}
+	} else if ext4.cache != nil {
 		if c, ok := ext4.cache.Get(inodeCacheKey(inodeAddress)); ok {
-			if i, ok := c.(Inode); ok {
+			switch i := c.(type) {
+			case *Inode:
+				return i, nil
+			case Inode:
 				return &i, nil
 			}
 		}
@@ -173,7 +180,10 @@ func (ext4 *FileSystem) getInode(inodeAddress int64) (*Inode, error) {
 		return nil, xerrors.Errorf("inode %d has an invalid size %d", inodeAddress, inode.GetSize())
 	}
 
-	if ext4.cache != nil {
+	// The cached *Inode is shared and never modified after this point.
+	if ext4.inodes != nil {
+		ext4.inodes.Add(inodeAddress, &inode)
+	} else if ext4.cache != nil {
 		ext4.cache.Add(inodeCacheKey(inodeAddress), inode)
 	}
 	return &inode, nil
