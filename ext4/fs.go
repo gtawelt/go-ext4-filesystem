@@ -787,7 +787,8 @@ func (ext4 *FileSystem) file(fi FileInfo, filePath string) (*File, error) {
 	}
 
 	blockSize := ext4.sb.GetBlockSize()
-	tbl := make([]Extent, 0, len(extents))
+	// Extents returns a slice we own, so it is filtered in place.
+	tbl := extents[:0]
 	for _, e := range extents {
 		// Uninitialized (unwritten) extents should read as zeros;
 		// omitting them from the table delegates to the sparse path in Read().
@@ -804,14 +805,22 @@ func (ext4 *FileSystem) file(fi FileInfo, filePath string) (*File, error) {
 		tbl = append(tbl, e)
 	}
 
-	return &File{
-		FileInfo:  fi,
-		fs:        ext4,
-		filePath:  filePath,
-		size:      size,
-		blockSize: blockSize,
-		blocks:    &extentTable{blockSize: blockSize, extents: tbl},
-	}, nil
+	// File and its extent table share one allocation.
+	h := &struct {
+		File
+		table extentTable
+	}{
+		File: File{
+			FileInfo:  fi,
+			fs:        ext4,
+			filePath:  filePath,
+			size:      size,
+			blockSize: blockSize,
+		},
+		table: extentTable{blockSize: blockSize, extents: tbl},
+	}
+	h.File.blocks = &h.table
+	return &h.File, nil
 }
 
 func (ext4 *FileSystem) wrapError(op, path string, err error) error {
