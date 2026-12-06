@@ -2,8 +2,9 @@ package ext4
 
 import (
 	"bytes"
+	"cmp"
 	"io"
-	"sort"
+	"slices"
 
 	"golang.org/x/xerrors"
 
@@ -65,15 +66,18 @@ func (ext4 *FileSystem) extentBudget() int64 {
 	return budget
 }
 
+func compareExtentBlock(a, b Extent) int { return cmp.Compare(a.Block, b.Block) }
+
 func (ext4 *FileSystem) Extents(inode *Inode) ([]Extent, error) {
 	budget := ext4.extentBudget()
 	extents, err := ext4.walkExtents(inode.BlockOrExtents[:], nil, nil, extentDepthRoot, &budget)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to get extents: %w", err)
 	}
-	sort.Slice(extents, func(i, j int) bool {
-		return extents[i].Block < extents[j].Block
-	})
+	// Extents of a well-formed tree already come in order; sort only if not.
+	if !slices.IsSortedFunc(extents, compareExtentBlock) {
+		slices.SortFunc(extents, compareExtentBlock)
+	}
 	return extents, nil
 }
 
