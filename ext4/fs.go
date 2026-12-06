@@ -128,6 +128,9 @@ func (ext4 *FileSystem) readDir(name string) ([]fs.DirEntry, error) {
 		return nil, xerrors.Errorf("failed to list file infos: %w", err)
 	}
 
+	// One backing array for all entries: a single allocation instead of one
+	// per boxed dirEntry.
+	slab := make([]dirEntry, 0, len(entries))
 	dirEntries := make([]fs.DirEntry, 0, len(entries))
 	for _, entry := range entries {
 		if entry.Name == "." || entry.Name == ".." {
@@ -137,13 +140,14 @@ func (ext4 *FileSystem) readDir(name string) ([]fs.DirEntry, error) {
 		if err != nil {
 			return nil, xerrors.Errorf("failed to get inode(%d): %w", entry.Inode, err)
 		}
-		dirEntries = append(dirEntries, dirEntry{
+		slab = append(slab, dirEntry{
 			FileInfo{
 				name:  entry.Name,
 				ino:   int64(entry.Inode),
 				inode: entryInode,
 			},
 		})
+		dirEntries = append(dirEntries, &slab[len(slab)-1])
 	}
 	return dirEntries, nil
 }
@@ -204,11 +208,27 @@ func (ext4 *FileSystem) walk(name string, depth int) (int64, *Inode, error) {
 		return cur, inode, nil
 	}
 
-	parts := strings.Split(rel, "/")
-	for i, part := range parts {
-		if part == "" || part == "." {
-			continue
+	// rel is clean (no empty, "." or ".." parts), so it is walked in place
+	// without splitting it into a slice.
+	for pos := 0; pos < len(rel); {
+		end := strings.IndexByte(rel[pos:], '/')
+		last := end < 0
+		if last {
+			end = len(rel)
+		} else {
+			end += pos
 		}
+		part := rel[pos:end]
+		before := ""
+		if pos > 0 {
+			before = rel[:pos-1]
+		}
+		rest := ""
+		if !last {
+			rest = rel[end+1:]
+		}
+		pos = end + 1
+
 		ino, err := ext4.lookup(cur, part)
 		if err != nil {
 			return 0, nil, err
@@ -226,16 +246,15 @@ func (ext4 *FileSystem) walk(name string, depth int) (int64, *Inode, error) {
 			if err != nil {
 				return 0, nil, xerrors.Errorf("failed to read link: %w", err)
 			}
-			rest := strings.Join(parts[i+1:], "/")
 			var next string
 			if path.IsAbs(target) {
 				next = path.Join("/", target, rest)
 			} else {
-				next = path.Join("/", strings.Join(parts[:i], "/"), target, rest)
+				next = path.Join("/", before, target, rest)
 			}
 			return ext4.walk(next, depth+1)
 		}
-		if i < len(parts)-1 && !child.IsDir() {
+		if !last && !child.IsDir() {
 			return 0, nil, xerrors.Errorf("%s is file, directory: %w", part, fs.ErrNotExist)
 		}
 		cur, inode = ino, child
