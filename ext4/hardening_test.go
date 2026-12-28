@@ -420,3 +420,50 @@ func TestReadBlockBounds(t *testing.T) {
 		t.Error("readBlock ignored a short read")
 	}
 }
+
+func TestDirExtentsUsedTwice(t *testing.T) {
+	ext := func(block uint32, length uint16, start uint32) Extent {
+		return Extent{Block: block, Len: length, StartLo: start}
+	}
+	if err := checkDirExtents([]Extent{ext(0, 2, 20), ext(2, 1, 10), ext(3, 5, 11), ext(8, 0, 12)}); err != nil {
+		t.Errorf("extents side by side: %v", err)
+	}
+	for name, extents := range map[string][]Extent{
+		"same block": {ext(0, 1, 10), ext(1, 1, 10)},
+		"overlap":    {ext(0, 1, 13), ext(1, 4, 10)},
+	} {
+		if err := checkDirExtents(extents); err == nil || !strings.Contains(err.Error(), "used twice") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	seen := dirBlocks{}
+	if err := seen.use(4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := seen.use(4096); err == nil {
+		t.Error("a block of a directory was read twice")
+	}
+}
+
+func TestPointerBlockOfItself(t *testing.T) {
+	fsys := testVolume(1<<20, 0) // blocks of 1 KiB
+	image := make([]byte, 1<<20)
+	const ptr = 100
+	for i := 0; i < 1024; i += 4 {
+		binary.LittleEndian.PutUint32(image[ptr*1024+i:], ptr)
+	}
+	fsys.r = io.NewSectionReader(bytes.NewReader(image), 0, int64(len(image)))
+	const perBlock = 256
+	for name, c := range map[string]struct {
+		addr  BlockAddressing
+		block int64
+	}{
+		"double": {BlockAddressing{DoubleIndirectBlock: ptr}, 12 + perBlock},
+		"triple": {BlockAddressing{TripleIndirectBlock: ptr}, 12 + perBlock + perBlock*perBlock},
+	} {
+		src := &blockAddressSource{fs: fsys, addr: c.addr, blockSize: 1024}
+		if _, _, err := src.offset(c.block); err != errPointerLoop {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

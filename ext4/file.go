@@ -68,6 +68,10 @@ func (t *extentTable) offset(block int64) (int64, bool, error) {
 	return (e.offset() + block - int64(e.Block)) * t.blockSize, true, nil
 }
 
+// errPointerLoop: a pointer block names itself or one above it. Only a crafted
+// inode does; its data would be the pointers, read without end.
+var errPointerLoop = xerrors.New("indirect block is used twice")
+
 // indirectCacheSize is how many indirect blocks a block-addressed file keeps
 // while reading. Sequential reads touch an outer and an inner block.
 const indirectCacheSize = 4
@@ -146,6 +150,9 @@ func (s *blockAddressSource) offset(block int64) (int64, bool, error) {
 		if err != nil || outer == 0 {
 			return 0, false, err
 		}
+		if outer == s.addr.DoubleIndirectBlock {
+			return 0, false, errPointerLoop
+		}
 		addr, err := s.entry(outer, block%perBlock)
 		if err != nil || addr == 0 {
 			return 0, false, err
@@ -161,6 +168,9 @@ func (s *blockAddressSource) offset(block int64) (int64, bool, error) {
 	middle, err := s.entry(outer, block/perBlock%perBlock)
 	if err != nil || middle == 0 {
 		return 0, false, err
+	}
+	if outer == s.addr.TripleIndirectBlock || middle == outer || middle == s.addr.TripleIndirectBlock {
+		return 0, false, errPointerLoop
 	}
 	addr, err := s.entry(middle, block%perBlock)
 	if err != nil || addr == 0 {

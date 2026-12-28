@@ -17,6 +17,8 @@ the link's folder). Changes by BackupZit that upstream does not have
 - ext4/ext4.go: the extent tree walk stops after as many nodes and extents
   as the volume has blocks (at most 4 Mi): a crafted tree can point many
   internal nodes at one block.
+- ext4/fs.go, ext4/file.go (2026-12-27): a directory whose blocks are named
+  twice, and pointer blocks that name themselves, end with an error.
 - The upstream tests are left out.
 
 Drop this fork once upstream has these checks.

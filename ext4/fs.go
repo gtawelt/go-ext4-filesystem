@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"sort"
 	"strings"
 
 	"golang.org/x/xerrors"
@@ -355,10 +356,13 @@ func (ext4 *FileSystem) buildDirectoryBlockMap(inode *Inode) (map[uint32]int64, 
 }
 
 // readLogicalBlock reads a single logical block using a pre-built block map.
-func (ext4 *FileSystem) readLogicalBlock(blockMap map[uint32]int64, logicalBlock uint32) ([]byte, error) {
+func (ext4 *FileSystem) readLogicalBlock(blockMap map[uint32]int64, seen dirBlocks, logicalBlock uint32) ([]byte, error) {
 	offset, ok := blockMap[logicalBlock]
 	if !ok {
 		return nil, xerrors.Errorf("logical block %d not found in block map", logicalBlock)
+	}
+	if err := seen.use(offset); err != nil {
+		return nil, err
 	}
 
 	buf := make([]byte, ext4.sb.GetBlockSize())
@@ -367,6 +371,41 @@ func (ext4 *FileSystem) readLogicalBlock(blockMap map[uint32]int64, logicalBlock
 		return nil, xerrors.Errorf("failed to read block at offset %#x: %w", offset, err)
 	}
 	return buf, nil
+}
+
+// dirBlocks notes which blocks of the disk a directory listing has read. A
+// real directory names each block once; a crafted one can name the same empty
+// block again and again, and reading them all would never end.
+type dirBlocks map[int64]struct{}
+
+func (d dirBlocks) use(offset int64) error {
+	if _, ok := d[offset]; ok {
+		return xerrors.Errorf("directory block at offset %#x is used twice", offset)
+	}
+	d[offset] = struct{}{}
+	return nil
+}
+
+// checkDirExtents refuses extents of a directory that share blocks of the
+// disk, by their ranges and so without a note per block.
+func checkDirExtents(extents []Extent) error {
+	if len(extents) < 2 {
+		return nil
+	}
+	byStart := append([]Extent(nil), extents...)
+	sort.Slice(byStart, func(i, j int) bool { return byStart[i].offset() < byStart[j].offset() })
+	end := int64(0)
+	for i := range byStart {
+		e := &byStart[i]
+		if e.GetLen() == 0 {
+			continue
+		}
+		if e.offset() < end {
+			return xerrors.Errorf("directory block %d is used twice", e.offset())
+		}
+		end = e.offset() + int64(e.GetLen())
+	}
+	return nil
 }
 
 // parseDxBlockNumbers extracts logical block numbers from dx_entry data.
@@ -398,7 +437,7 @@ func parseDxBlockNumbers(data []byte, count uint16) []uint32 {
 
 // collectLeafBlocks recursively traverses HTree internal nodes to collect
 // all leaf block numbers.
-func (ext4 *FileSystem) collectLeafBlocks(blockMap map[uint32]int64, nodeBlocks []uint32, remainingDepth uint8, budget *int64) ([]uint32, error) {
+func (ext4 *FileSystem) collectLeafBlocks(blockMap map[uint32]int64, seen dirBlocks, nodeBlocks []uint32, remainingDepth uint8, budget *int64) ([]uint32, error) {
 	if remainingDepth == 0 {
 		return nodeBlocks, nil
 	}
@@ -408,7 +447,7 @@ func (ext4 *FileSystem) collectLeafBlocks(blockMap map[uint32]int64, nodeBlocks 
 		if *budget--; *budget < 0 {
 			return nil, xerrors.New("htree larger than the volume")
 		}
-		data, err := ext4.readLogicalBlock(blockMap, nodeBlock)
+		data, err := ext4.readLogicalBlock(blockMap, seen, nodeBlock)
 		if err != nil {
 			return nil, xerrors.Errorf("failed to read internal node block %d: %w", nodeBlock, err)
 		}
@@ -431,7 +470,7 @@ func (ext4 *FileSystem) collectLeafBlocks(blockMap map[uint32]int64, nodeBlocks 
 
 		childBlocks := parseDxBlockNumbers(data[0x0C:], cl.Count)
 
-		leaves, err := ext4.collectLeafBlocks(blockMap, childBlocks, remainingDepth-1, budget)
+		leaves, err := ext4.collectLeafBlocks(blockMap, seen, childBlocks, remainingDepth-1, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -449,8 +488,10 @@ func (ext4 *FileSystem) listEntriesHTree(inode *Inode) ([]DirectoryEntry2, error
 		return nil, xerrors.Errorf("failed to build block map: %w", err)
 	}
 
+	seen := dirBlocks{}
+
 	// Read root block (logical block 0)
-	rootData, err := ext4.readLogicalBlock(blockMap, 0)
+	rootData, err := ext4.readLogicalBlock(blockMap, seen, 0)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to read htree root block: %w", err)
 	}
@@ -490,7 +531,7 @@ func (ext4 *FileSystem) listEntriesHTree(inode *Inode) ([]DirectoryEntry2, error
 
 	// Traverse tree to collect all leaf block numbers
 	budget := ext4.extentBudget()
-	leafBlocks, err := ext4.collectLeafBlocks(blockMap, rootBlocks, rootInfo.IndirectLevels, &budget)
+	leafBlocks, err := ext4.collectLeafBlocks(blockMap, seen, rootBlocks, rootInfo.IndirectLevels, &budget)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to collect htree leaf blocks: %w", err)
 	}
@@ -498,7 +539,7 @@ func (ext4 *FileSystem) listEntriesHTree(inode *Inode) ([]DirectoryEntry2, error
 	// Read directory entries from each leaf block
 	var entries []DirectoryEntry2
 	for _, logBlock := range leafBlocks {
-		data, err := ext4.readLogicalBlock(blockMap, logBlock)
+		data, err := ext4.readLogicalBlock(blockMap, seen, logBlock)
 		if err != nil {
 			return nil, xerrors.Errorf("failed to read leaf block %d: %w", logBlock, err)
 		}
@@ -532,11 +573,15 @@ func (ext4 *FileSystem) listEntries(ino int64) ([]DirectoryEntry2, error) {
 			return nil, xerrors.Errorf("failed to get block address: %w", err)
 		}
 
+		seen := dirBlocks{}
 		for _, blockAddress := range blockAddresses {
 			if blockAddress == 0 {
 				continue
 			}
 			if err := ext4.checkBlock(int64(blockAddress)); err != nil {
+				return nil, err
+			}
+			if err := seen.use(int64(blockAddress) * blockSize); err != nil {
 				return nil, err
 			}
 
@@ -557,6 +602,10 @@ func (ext4 *FileSystem) listEntries(ino int64) ([]DirectoryEntry2, error) {
 	extents, err := ext4.Extents(inode)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to get extents: %w", err)
+	}
+
+	if err := checkDirExtents(extents); err != nil {
+		return nil, err
 	}
 
 	var entries []DirectoryEntry2

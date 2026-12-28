@@ -536,13 +536,13 @@ func TestReadLogicalBlockMissingBlock(t *testing.T) {
 	}
 
 	// Read existing block - should succeed
-	_, err := ext4fs.readLogicalBlock(blockMap, 0)
+	_, err := ext4fs.readLogicalBlock(blockMap, dirBlocks{}, 0)
 	if err != nil {
 		t.Fatalf("unexpected error reading existing block: %v", err)
 	}
 
 	// Read missing block - should fail
-	_, err = ext4fs.readLogicalBlock(blockMap, 99)
+	_, err = ext4fs.readLogicalBlock(blockMap, dirBlocks{}, 99)
 	if err == nil {
 		t.Fatal("expected error for missing logical block, got nil")
 	}
