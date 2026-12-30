@@ -806,8 +806,8 @@ func TestListEntriesDispatchesToHTree(t *testing.T) {
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
 	ext4fs := withGroups(&FileSystem{
-		r:  sr,
-		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
+		r:     sr,
+		sb:    Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
 		cache: &mockCache[string, any]{},
 	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 
@@ -1273,8 +1273,8 @@ func TestListEntriesExtentReadAt(t *testing.T) {
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
 	ext4fs := withGroups(&FileSystem{
-		r:  sr,
-		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
+		r:     sr,
+		sb:    Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
 		cache: &mockCache[string, any]{},
 	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 
@@ -1325,8 +1325,8 @@ func TestListEntriesExtentRejectsUninitializedExtent(t *testing.T) {
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
 	ext4fs := withGroups(&FileSystem{
-		r:  sr,
-		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
+		r:     sr,
+		sb:    Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
 		cache: &mockCache[string, any]{},
 	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 
@@ -1384,8 +1384,8 @@ func TestListEntriesBlockAddressingReadAt(t *testing.T) {
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
 	ext4fs := withGroups(&FileSystem{
-		r:  sr,
-		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
+		r:     sr,
+		sb:    Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
 		cache: &mockCache[string, any]{},
 	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 
@@ -1556,8 +1556,8 @@ func buildSymlinkTestFS() *FileSystem {
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
 	return withGroups(&FileSystem{
-		r:  sr,
-		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
+		r:     sr,
+		sb:    Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
 		cache: &mockCache[string, any]{},
 	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 }
@@ -1703,8 +1703,8 @@ func TestReadLinkBoundsCheckInline(t *testing.T) {
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
 	ext4fs := withGroups(&FileSystem{
-		r:  sr,
-		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
+		r:     sr,
+		sb:    Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
 		cache: &mockCache[string, any]{},
 	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 
