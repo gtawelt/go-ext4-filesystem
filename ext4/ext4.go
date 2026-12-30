@@ -81,34 +81,80 @@ func (ext4 *FileSystem) Extents(inode *Inode) ([]Extent, error) {
 	return extents, nil
 }
 
-func (sb Superblock) getGroupDescriptor(r io.SectionReader) ([]GroupDescriptor, error) {
-	count := int64(sb.GetGroupDescriptorTableCount())
-	if count <= 0 {
-		return nil, xerrors.New("ext4 superblock names no block groups")
-	}
+// groupDescriptorOffset returns where the descriptor of a block group is.
+func (sb *Superblock) groupDescriptorOffset(group int64) int64 {
+	size := sb.DescSizeBytes()
 	blockSize := sb.GetBlockSize()
-	if blockSize <= 0 {
-		return nil, xerrors.Errorf("invalid block size for log block size %d", sb.LogBlockSize)
+	perBlock := blockSize / size
+	if meta := group / perBlock; sb.FeatureIncompatMetaBg() && meta >= int64(sb.FirstMetaBg) {
+		// Volumes with very many groups (small groups, or hundreds of
+		// terabytes): each block of descriptors is in the first of the groups
+		// it describes, behind the copy of the super block if there is one.
+		first := meta * perBlock
+		block := int64(sb.FirstDataBlock) + first*int64(sb.BlockPerGroup)
+		if sb.hasSuperblock(first) {
+			block++
+		}
+		return block*blockSize + group%perBlock*size
 	}
-	descSize := sb.DescSizeBytes()
-	offset := (int64(sb.FirstDataBlock) + 1) * blockSize
-	need := count * descSize
-	if offset < 0 || offset > r.Size() || need > r.Size()-offset {
-		return nil, xerrors.Errorf("group descriptor table of %d groups at offset %#x is outside the volume (%d bytes)",
-			count, offset, r.Size())
-	}
+	return (int64(sb.FirstDataBlock)+1)*blockSize + group*size
+}
 
-	buf := make([]byte, need)
-	if _, err := r.ReadAt(buf, offset); err != nil {
-		return nil, xerrors.Errorf("failed to read group descriptors: %w", err)
+// hasSuperblock tells whether a block group begins with a copy of the super
+// block.
+func (sb *Superblock) hasSuperblock(group int64) bool {
+	switch {
+	case group == 0:
+		return true
+	case sb.FeatureCompatSparseSuper2():
+		return group == int64(sb.BackupBgs[0]) || group == int64(sb.BackupBgs[1])
+	case group == 1 || !sb.FeatureRoCompatSparseSuper():
+		return true
 	}
+	for _, n := range []int64{3, 5, 7} {
+		p := n
+		for p < group {
+			p *= n
+		}
+		if p == group {
+			return true
+		}
+	}
+	return false
+}
 
-	wide := descSize == 64
-	gds := make([]GroupDescriptor, 0, count)
-	for i := int64(0); i < count; i++ {
-		gds = append(gds, parseGroupDescriptor(buf[i*descSize:(i+1)*descSize], wide))
+// groupCacheSize is how many group descriptors are kept, by group number.
+const groupCacheSize = 256
+
+type cachedGroup struct {
+	group int64
+	gd    GroupDescriptor
+}
+
+// groupDescriptor reads the descriptor of a block group. Only some are kept: a
+// volume can have many millions of groups, a crafted one without taking any
+// space in the image.
+func (ext4 *FileSystem) groupDescriptor(group int64) (*GroupDescriptor, error) {
+	if groups := int64(ext4.sb.GetGroupDescriptorTableCount()); group < 0 || group >= groups {
+		log.Logger.Debugf("group descriptor %d of %d groups", group, groups)
+		return nil, xerrors.Errorf("block group %d is out of range (%d groups)", group, groups)
 	}
-	return gds, nil
+	slot := &ext4.groups[group%groupCacheSize]
+	if c := slot.Load(); c != nil && c.group == group {
+		return &c.gd, nil
+	}
+	size := ext4.sb.DescSizeBytes()
+	offset := ext4.sb.groupDescriptorOffset(group)
+	if offset < 0 || offset > ext4.r.Size()-size {
+		return nil, xerrors.Errorf("group descriptor %d at offset %#x is outside the volume (%d bytes)", group, offset, ext4.r.Size())
+	}
+	buf := make([]byte, size)
+	if n, err := ext4.r.ReadAt(buf, offset); n < len(buf) {
+		return nil, xerrors.Errorf("failed to read group descriptor %d: %w", group, err)
+	}
+	c := &cachedGroup{group: group, gd: parseGroupDescriptor(buf, size == 64)}
+	slot.Store(c)
+	return &c.gd, nil
 }
 
 func (ext4 *FileSystem) getInode(inodeAddress int64) (*Inode, error) {
@@ -140,11 +186,10 @@ func (ext4 *FileSystem) getInode(inodeAddress int64) (*Inode, error) {
 		return nil, xerrors.Errorf("invalid inodes per group %d", inodePerGroup)
 	}
 	bgdIndex := (inodeAddress - 1) / inodePerGroup
-	if bgdIndex >= int64(len(ext4.gds)) {
-		log.Logger.Debugf("inodeAddress: %d, InodePerGroup: %d, bgdIndex: %d", inodeAddress, ext4.sb.InodePerGroup, bgdIndex)
-		return nil, xerrors.Errorf("failed to get inode: bgdIndex is out of range bgdIndex: %d len(ext4.gds): %d", bgdIndex, len(ext4.gds))
+	bgd, err := ext4.groupDescriptor(bgdIndex)
+	if err != nil {
+		return nil, xerrors.Errorf("failed to get inode %d: %w", inodeAddress, err)
 	}
-	bgd := &ext4.gds[bgdIndex]
 	index := (inodeAddress - 1) % inodePerGroup
 
 	blockSize := ext4.sb.GetBlockSize()

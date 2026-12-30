@@ -154,14 +154,14 @@ func TestAppendDirEntriesBounds(t *testing.T) {
 }
 
 func TestAppendDirEntriesLimit(t *testing.T) {
-	dst := make([]DirectoryEntry2, maxDirEntries)
+	dst := make([]DirectoryEntry2, MaxDirEntries)
 	data := make([]byte, 16)
 	binary.LittleEndian.PutUint32(data[0:], 5)
 	binary.LittleEndian.PutUint16(data[4:], 16)
 	data[6] = 3
 	copy(data[8:], "one")
 	if _, err := appendDirEntries(dst, data); err == nil {
-		t.Fatal("appendDirEntries accepted more than maxDirEntries entries")
+		t.Fatal("appendDirEntries accepted more than MaxDirEntries entries")
 	}
 }
 
@@ -289,15 +289,16 @@ func TestGetBlockAddressesRejectsHugeInodes(t *testing.T) {
 
 func TestFileRejectsNegativeSize(t *testing.T) {
 	fsys := testVolume(4096*16, 2)
-	fi := FileInfo{inode: &Inode{Mode: 0x8000 | 0o644, SizeHigh: 0xFFFFFFFF, SizeLo: 0xFFFFFFFF}}
+	inode := &Inode{Mode: 0x8000 | 0o644, SizeHigh: 0xFFFFFFFF, SizeLo: 0xFFFFFFFF}
+	fi := FileInfo{inode: newListedInode(inode)}
 
-	if _, err := fsys.file(fi, "file"); err == nil {
+	if _, err := fsys.file(fi, inode, "file"); err == nil {
 		t.Error("file() accepted a negative size")
 	}
-	if _, err := fsys.fileFromBlock(fi, "file"); err == nil {
+	if _, err := fsys.fileFromBlock(fi, inode, "file"); err == nil {
 		t.Error("fileFromBlock() accepted a negative size")
 	}
-	if _, err := fsys.readLink(fi, "link"); err == nil {
+	if _, err := fsys.readLink("link", 12, inode, "link"); err == nil {
 		t.Error("readLink() accepted a negative size")
 	}
 }
@@ -312,7 +313,7 @@ func TestFileSizeHigh(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f, err := fsys.file(FileInfo{inode: inode}, "large")
+	f, err := fsys.openInode("large", 12, inode, "large")
 	if err != nil {
 		t.Fatalf("file(): %v", err)
 	}
@@ -376,7 +377,7 @@ func TestSuperblockValidate(t *testing.T) {
 		{"no blocks", modify(func(sb *Superblock) { sb.BlockCountLo = 0 }), volume, "names 0 blocks"},
 		{"first data block beyond the volume", modify(func(sb *Superblock) { sb.FirstDataBlock = 1 << 20 }), volume, "first data block"},
 		{"bigalloc", modify(func(sb *Superblock) { sb.FeatureRoCompat = FEATURE_RO_COMPAT_BIGALLOC }), volume, "bigalloc"},
-		{"inline data", modify(func(sb *Superblock) { sb.FeatureIncompat = FEATURE_INCOMPAT_INLINE_DATA }), volume, "inline data"},
+		{"small groups", modify(func(sb *Superblock) { sb.BlockPerGroup = 255 }), volume, "implausible"},
 		{"compression", modify(func(sb *Superblock) { sb.FeatureIncompat = FEATURE_INCOMPAT_COMPRESSION }), volume, "compressed"},
 		{"journal device", modify(func(sb *Superblock) { sb.FeatureIncompat = FEATURE_INCOMPAT_JOURNAL_DEV }), volume, "journal"},
 		{"more blocks than the volume", valid, 4096, "the volume holds"},
@@ -406,9 +407,12 @@ func TestGetGroupDescriptorOutsideVolume(t *testing.T) {
 		RevLevel:       1,
 		InodeSize:      256,
 	}
-	r := io.NewSectionReader(bytes.NewReader(make([]byte, 4096)), 0, 4096)
-	if _, err := sb.getGroupDescriptor(*r); err == nil {
-		t.Fatal("getGroupDescriptor read a table outside the volume")
+	fsys := &FileSystem{sb: sb, r: io.NewSectionReader(bytes.NewReader(make([]byte, 4096)), 0, 4096)}
+	if _, err := fsys.groupDescriptor(0); err == nil || !strings.Contains(err.Error(), "outside the volume") {
+		t.Fatalf("groupDescriptor outside the volume: %v", err)
+	}
+	if _, err := fsys.groupDescriptor(32); err == nil || !strings.Contains(err.Error(), "out of range") {
+		t.Fatalf("groupDescriptor of a group that does not exist: %v", err)
 	}
 }
 

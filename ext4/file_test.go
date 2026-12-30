@@ -19,7 +19,7 @@ func newTestFile(image []byte, blockSize int64, fileSize int64, table dataTable)
 	return &File{
 		FileInfo: FileInfo{
 			name:  "test",
-			inode: inode,
+			inode: newListedInode(inode),
 		},
 		fs:        fs,
 		blockSize: blockSize,
@@ -233,7 +233,7 @@ func TestFileInfoMode(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			fi := FileInfo{
 				name:  "test",
-				inode: &Inode{Mode: tt.imode},
+				inode: newListedInode(&Inode{Mode: tt.imode}),
 			}
 			got := fi.Mode()
 
@@ -307,7 +307,7 @@ func TestFileRead_FullLengthExtent(t *testing.T) {
 	copy(inode.BlockOrExtents[:], extData[:])
 	fs := &FileSystem{r: r, sb: Superblock{LogBlockSize: 0}} // 1024
 
-	f, err := fs.file(FileInfo{name: "test", inode: inode}, "test")
+	f, err := fs.openInode("test", 12, inode, "test")
 	if err != nil {
 		t.Fatalf("file() error: %v", err)
 	}
@@ -372,8 +372,7 @@ func TestFileRead_UninitializedExtentReadsZeros(t *testing.T) {
 		sb: Superblock{LogBlockSize: 2}, // 4096
 	}
 
-	fi := FileInfo{name: "test", inode: inode}
-	f, err := fs.file(fi, "test")
+	f, err := fs.openInode("test", 12, inode, "test")
 	if err != nil {
 		t.Fatalf("file() error: %v", err)
 	}

@@ -383,14 +383,6 @@ func TestNewFSRejectsUnsupportedLayouts(t *testing.T) {
 			errSub: "bigalloc",
 		},
 		{
-			name: "inline data",
-			patch: func(image []byte) {
-				bits := bytesAt(image, 1024+0x60)
-				putUint32(image, 1024+0x60, bits|ext4.FEATURE_INCOMPAT_INLINE_DATA)
-			},
-			errSub: "inline data",
-		},
-		{
 			name: "block size above 64 KiB",
 			patch: func(image []byte) {
 				putUint32(image, 1024+0x18, 7) // LogBlockSize

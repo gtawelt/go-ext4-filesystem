@@ -805,14 +805,11 @@ func TestListEntriesDispatchesToHTree(t *testing.T) {
 	copy(image[2*blockSize+256:], inodeBuf.Bytes())
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
-	ext4fs := &FileSystem{
+	ext4fs := withGroups(&FileSystem{
 		r:  sr,
 		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
-		gds: []GroupDescriptor{
-			{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}},
-		},
 		cache: &mockCache[string, any]{},
-	}
+	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 
 	// Call listEntries (not listEntriesHTree) to verify dispatch
 	entries, err := ext4fs.listEntries(rootInodeNumber)
@@ -1106,11 +1103,7 @@ func TestFileFromBlockSkipsZeroAddresses(t *testing.T) {
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(len(image)))
 	ext4fs := &FileSystem{r: sr, sb: Superblock{LogBlockSize: 2}, cache: &mockCache[string, any]{}}
 
-	fi := FileInfo{
-		name:  "sparse.bin",
-		inode: inode,
-	}
-	f, err := ext4fs.fileFromBlock(fi, "sparse.bin")
+	f, err := ext4fs.fileFromBlock(FileInfo{name: "sparse.bin", inode: newListedInode(inode)}, inode, "sparse.bin")
 	if err != nil {
 		t.Fatalf("fileFromBlock failed: %v", err)
 	}
@@ -1187,11 +1180,7 @@ func TestFileReadPartialLastBlock(t *testing.T) {
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(len(image)))
 	ext4fs := &FileSystem{r: sr, sb: Superblock{LogBlockSize: 2}, cache: &mockCache[string, any]{}}
 
-	fi := FileInfo{
-		name:  "partial.bin",
-		inode: inode,
-	}
-	f, err := ext4fs.fileFromBlock(fi, "partial.bin")
+	f, err := ext4fs.fileFromBlock(FileInfo{name: "partial.bin", inode: newListedInode(inode)}, inode, "partial.bin")
 	if err != nil {
 		t.Fatalf("fileFromBlock failed: %v", err)
 	}
@@ -1283,14 +1272,11 @@ func TestListEntriesExtentReadAt(t *testing.T) {
 	copy(image[2*blockSize+256:], inodeBuf.Bytes())
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
-	ext4fs := &FileSystem{
+	ext4fs := withGroups(&FileSystem{
 		r:  sr,
 		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
-		gds: []GroupDescriptor{
-			{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}},
-		},
 		cache: &mockCache[string, any]{},
-	}
+	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 
 	entries, err := ext4fs.listEntries(rootInodeNumber)
 	if err != nil {
@@ -1338,14 +1324,11 @@ func TestListEntriesExtentRejectsUninitializedExtent(t *testing.T) {
 	copy(image[2*blockSize+256:], inodeBuf.Bytes())
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
-	ext4fs := &FileSystem{
+	ext4fs := withGroups(&FileSystem{
 		r:  sr,
 		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
-		gds: []GroupDescriptor{
-			{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}},
-		},
 		cache: &mockCache[string, any]{},
-	}
+	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 
 	_, err := ext4fs.listEntries(rootInodeNumber)
 	if err == nil {
@@ -1400,14 +1383,11 @@ func TestListEntriesBlockAddressingReadAt(t *testing.T) {
 	copy(image[2*blockSize+256:], inodeBuf.Bytes())
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
-	ext4fs := &FileSystem{
+	ext4fs := withGroups(&FileSystem{
 		r:  sr,
 		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
-		gds: []GroupDescriptor{
-			{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}},
-		},
 		cache: &mockCache[string, any]{},
-	}
+	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 
 	entries, err := ext4fs.listEntries(rootInodeNumber)
 	if err != nil {
@@ -1575,14 +1555,11 @@ func buildSymlinkTestFS() *FileSystem {
 	writeInodeToImage(image, 16, loop2Inode, 2, blockSize, inodeSize)
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
-	return &FileSystem{
+	return withGroups(&FileSystem{
 		r:  sr,
 		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
-		gds: []GroupDescriptor{
-			{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}},
-		},
 		cache: &mockCache[string, any]{},
-	}
+	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 }
 
 func TestReadLinkInline(t *testing.T) {
@@ -1725,14 +1702,11 @@ func TestReadLinkBoundsCheckInline(t *testing.T) {
 	writeInodeToImage(image, 10, badInode, 2, blockSize, inodeSize)
 
 	sr := io.NewSectionReader(bytes.NewReader(image), 0, int64(totalSize))
-	ext4fs := &FileSystem{
+	ext4fs := withGroups(&FileSystem{
 		r:  sr,
 		sb: Superblock{LogBlockSize: 2, InodePerGroup: 64, InodeSize: 256},
-		gds: []GroupDescriptor{
-			{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}},
-		},
 		cache: &mockCache[string, any]{},
-	}
+	}, GroupDescriptor{GroupDescriptor32: GroupDescriptor32{InodeTableLo: 2}})
 
 	_, err := ext4fs.ReadLink("bad_link")
 	if err == nil {
@@ -1943,7 +1917,7 @@ func (d *testDisk) open(t *testing.T, r io.ReaderAt, cache Cache[string, any]) *
 	for g := range gds {
 		gds[g].InodeTableLo = uint32(d.inodeTableBlock(g))
 	}
-	return &FileSystem{
+	return withGroups(&FileSystem{
 		r: io.NewSectionReader(r, 0, walkTestGroups*walkTestBlocksPerGroup*walkTestBlockSize),
 		sb: Superblock{
 			LogBlockSize:  2,
@@ -1951,10 +1925,9 @@ func (d *testDisk) open(t *testing.T, r io.ReaderAt, cache Cache[string, any]) *
 			InodePerGroup: walkTestInodesPerGroup,
 			InodeSize:     walkTestInodeSize,
 		},
-		gds:   gds,
 		cache: cache,
 		dirs:  newDirCache(defaultDirCacheEntries), // as NewFS does
-	}
+	}, gds...)
 }
 
 // walkResult walks fsys as a scanner does: it lists each directory, and opens

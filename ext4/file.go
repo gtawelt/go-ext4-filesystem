@@ -179,10 +179,25 @@ func (s *blockAddressSource) offset(block int64) (int64, bool, error) {
 	return int64(addr) * s.blockSize, true, nil
 }
 
+// listedInode is what a FileInfo keeps of an inode: a folder can have millions
+// of them, and the whole inode is ten times as large.
+type listedInode struct {
+	Mode       uint16
+	BlocksHigh uint16
+	BlocksLo   uint32
+	Flags      uint32
+	Mtime      uint32
+	Size       int64
+}
+
+func newListedInode(i *Inode) *listedInode {
+	return &listedInode{Mode: i.Mode, BlocksHigh: i.BlocksHigh, BlocksLo: i.BlocksLo, Flags: i.Flags, Mtime: i.Mtime, Size: i.GetSize()}
+}
+
 // FileInfo is implemented io/fs FileInfo interface
 type FileInfo struct {
 	name  string
-	inode *Inode
+	inode *listedInode
 	ino   int64
 }
 
@@ -215,7 +230,7 @@ func (fi FileInfo) Name() string {
 }
 
 func (fi FileInfo) Size() int64 {
-	return fi.inode.GetSize()
+	return fi.inode.Size
 }
 
 func (fi FileInfo) Mode() fs.FileMode {
@@ -258,7 +273,7 @@ func (fi FileInfo) ModTime() time.Time {
 }
 
 func (fi FileInfo) IsDir() bool {
-	return fi.inode.IsDir()
+	return fi.inode.Mode&FileTypeMask == FileTypeDir
 }
 
 func (fi FileInfo) Sys() interface{} {

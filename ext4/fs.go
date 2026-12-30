@@ -8,6 +8,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/xerrors"
 )
@@ -18,6 +19,11 @@ var (
 	_ fs.StatFS    = &FileSystem{}
 )
 
+// MaxDirEntries bounds the names of one folder: a crafted one can hold
+// hundreds of millions in blocks that take no space in the image. A folder
+// beyond it is an error, never a shorter listing.
+var MaxDirEntries = 4 << 20 // a variable for tests
+
 // maxDirReadChunk bounds one directory read. A directory extent counts up to
 // 32768 blocks (128 MiB with 4 KiB blocks); reading it in chunks keeps the
 // memory footprint small.
@@ -27,8 +33,9 @@ const maxDirReadChunk = 1 << 20
 type FileSystem struct {
 	r *io.SectionReader
 
-	sb  Superblock
-	gds []GroupDescriptor
+	sb Superblock
+	// groups holds the group descriptors read last (see groupDescriptor).
+	groups [groupCacheSize]atomic.Pointer[cachedGroup]
 
 	// cache stores parsed inodes; nil disables caching (see getInode).
 	cache Cache[string, any]
@@ -85,11 +92,6 @@ func NewFS(r io.SectionReader, cache Cache[string, any]) (*FileSystem, error) {
 		return nil, xerrors.Errorf("Block/inode mismatch: %d %d %d", sb.GetBlockCount(), numBlockGroups, numBlockGroups2)
 	}
 
-	gds, err := sb.getGroupDescriptor(r)
-	if err != nil {
-		return nil, xerrors.Errorf("failed to get group Descriptor: %w", err)
-	}
-
 	var inodes *inodeCache
 	if cache == nil {
 		inodes = newInodeCache(defaultInodeCacheSize)
@@ -98,7 +100,6 @@ func NewFS(r io.SectionReader, cache Cache[string, any]) (*FileSystem, error) {
 		inodes: inodes,
 		r:      &r,
 		sb:     sb,
-		gds:    gds,
 		cache:  cache,
 		dirs:   newDirCache(defaultDirCacheEntries),
 	}
@@ -133,13 +134,20 @@ func (ext4 *FileSystem) readDir(name string) ([]fs.DirEntry, error) {
 	// per boxed dirEntry.
 	slab := make([]dirEntry, 0, len(entries))
 	dirEntries := make([]fs.DirEntry, 0, len(entries))
+	// The names of one inode (hard links) share it.
+	inodes := make(map[uint32]*listedInode)
 	for _, entry := range entries {
 		if entry.Name == "." || entry.Name == ".." {
 			continue
 		}
-		entryInode, err := ext4.getInode(int64(entry.Inode))
-		if err != nil {
-			return nil, xerrors.Errorf("failed to get inode(%d): %w", entry.Inode, err)
+		entryInode := inodes[entry.Inode]
+		if entryInode == nil {
+			full, err := ext4.getInode(int64(entry.Inode))
+			if err != nil {
+				return nil, xerrors.Errorf("failed to get inode(%d): %w", entry.Inode, err)
+			}
+			entryInode = newListedInode(full)
+			inodes[entry.Inode] = entryInode
 		}
 		slab = append(slab, dirEntry{
 			FileInfo{
@@ -243,7 +251,7 @@ func (ext4 *FileSystem) walk(name string, depth int) (int64, *Inode, error) {
 			if depth >= maxSymlinkDepth {
 				return 0, nil, xerrors.New("too many levels of symbolic links")
 			}
-			target, err := ext4.readLink(FileInfo{name: part, ino: ino, inode: child}, name)
+			target, err := ext4.readLink(part, ino, child, name)
 			if err != nil {
 				return 0, nil, xerrors.Errorf("failed to read link: %w", err)
 			}
@@ -275,7 +283,9 @@ func appendDirEntries(dst []DirectoryEntry2, data []byte) ([]DirectoryEntry2, er
 		nameLenRaw := data[off+6]
 		nameLen := int(nameLenRaw)
 		flags := data[off+7]
-
+		if len(data) == 1<<16 && (recLen == 0 || recLen == 1<<16-1) {
+			recLen = len(data) // which 16 bits do not hold
+		}
 		if recLen < dirEntryHeaderLen || recLen > len(data)-off {
 			break
 		}
@@ -288,8 +298,8 @@ func appendDirEntries(dst []DirectoryEntry2, data []byte) ([]DirectoryEntry2, er
 		if inode != 0 && nameLen > 0 {
 			name := string(data[off+dirEntryHeaderLen : off+dirEntryHeaderLen+nameLen])
 			if name != "." && name != ".." {
-				if len(dst) >= maxDirEntries {
-					return nil, xerrors.New("directory has too many entries")
+				if len(dst) >= MaxDirEntries {
+					return nil, xerrors.Errorf("directory too large: more than %d entries", MaxDirEntries)
 				}
 				dst = append(dst, DirectoryEntry2{
 					Inode:   inode,
@@ -314,6 +324,47 @@ func extractDirectoryEntries(directoryReader *bytes.Buffer) ([]DirectoryEntry2, 
 	return dirEntries, nil
 }
 
+// checkDirSize refuses a directory of more blocks than maxDirBlocks or
+// maxDirBytes allow, before anything is allocated for them.
+func (ext4 *FileSystem) checkDirSize(blocks int64) error {
+	if blocks > maxDirBlocks || blocks > maxDirBytes/ext4.sb.GetBlockSize() {
+		return xerrors.Errorf("directory too large: %d blocks", blocks)
+	}
+	return nil
+}
+
+// directoryExtents returns the extents of a directory, none of which share
+// blocks of the disk.
+func (ext4 *FileSystem) directoryExtents(inode *Inode) ([]Extent, error) {
+	extents, err := ext4.Extents(inode)
+	if err != nil {
+		return nil, xerrors.Errorf("failed to get extents: %w", err)
+	}
+	if err := checkDirExtents(extents); err != nil {
+		return nil, err
+	}
+	blocks := int64(0)
+	for i := range extents {
+		blocks += int64(extents[i].GetLen())
+	}
+	if err := ext4.checkDirSize(blocks); err != nil {
+		return nil, err
+	}
+	return extents, nil
+}
+
+// directoryBlockAddresses returns the blocks of a directory without extents.
+func (ext4 *FileSystem) directoryBlockAddresses(inode *Inode) ([]uint32, error) {
+	if err := ext4.checkDirSize(inode.GetSize() / ext4.sb.GetBlockSize()); err != nil {
+		return nil, err
+	}
+	addresses, err := inode.GetBlockAddresses(ext4)
+	if err != nil {
+		return nil, xerrors.Errorf("failed to get block addresses: %w", err)
+	}
+	return addresses, nil
+}
+
 // buildDirectoryBlockMap builds a mapping from logical directory block numbers
 // to physical byte offsets for the given inode.
 func (ext4 *FileSystem) buildDirectoryBlockMap(inode *Inode) (map[uint32]int64, error) {
@@ -321,9 +372,9 @@ func (ext4 *FileSystem) buildDirectoryBlockMap(inode *Inode) (map[uint32]int64, 
 	m := make(map[uint32]int64)
 
 	if inode.UsesExtents() {
-		extents, err := ext4.Extents(inode)
+		extents, err := ext4.directoryExtents(inode)
 		if err != nil {
-			return nil, xerrors.Errorf("failed to get extents: %w", err)
+			return nil, err
 		}
 		for _, e := range extents {
 			if e.IsUninitialized() {
@@ -340,9 +391,9 @@ func (ext4 *FileSystem) buildDirectoryBlockMap(inode *Inode) (map[uint32]int64, 
 			}
 		}
 	} else {
-		blockAddresses, err := inode.GetBlockAddresses(ext4)
+		blockAddresses, err := ext4.directoryBlockAddresses(inode)
 		if err != nil {
-			return nil, xerrors.Errorf("failed to get block addresses: %w", err)
+			return nil, err
 		}
 		for i, addr := range blockAddresses {
 			if addr == 0 {
@@ -474,6 +525,9 @@ func (ext4 *FileSystem) collectLeafBlocks(blockMap map[uint32]int64, seen dirBlo
 		if err != nil {
 			return nil, err
 		}
+		if err := ext4.checkDirSize(int64(len(leafBlocks) + len(leaves))); err != nil {
+			return nil, err
+		}
 		leafBlocks = append(leafBlocks, leaves...)
 	}
 
@@ -559,6 +613,9 @@ func (ext4 *FileSystem) listEntries(ino int64) ([]DirectoryEntry2, error) {
 		return nil, xerrors.Errorf("failed to get inode(%d): %w", ino, err)
 	}
 
+	if inode.UsesInlineData() {
+		return nil, readable(inode)
+	}
 	if inode.UsesDirectoryHashTree() {
 		return ext4.listEntriesHTree(inode)
 	}
@@ -568,9 +625,9 @@ func (ext4 *FileSystem) listEntries(ino int64) ([]DirectoryEntry2, error) {
 	if !inode.UsesExtents() {
 		var dirEntries []DirectoryEntry2
 
-		blockAddresses, err := inode.GetBlockAddresses(ext4)
+		blockAddresses, err := ext4.directoryBlockAddresses(inode)
 		if err != nil {
-			return nil, xerrors.Errorf("failed to get block address: %w", err)
+			return nil, err
 		}
 
 		seen := dirBlocks{}
@@ -599,12 +656,8 @@ func (ext4 *FileSystem) listEntries(ino int64) ([]DirectoryEntry2, error) {
 		return dirEntries, nil
 	}
 
-	extents, err := ext4.Extents(inode)
+	extents, err := ext4.directoryExtents(inode)
 	if err != nil {
-		return nil, xerrors.Errorf("failed to get extents: %w", err)
-	}
-
-	if err := checkDirExtents(extents); err != nil {
 		return nil, err
 	}
 
@@ -628,9 +681,13 @@ func (ext4 *FileSystem) listEntries(ino int64) ([]DirectoryEntry2, error) {
 			if err != nil {
 				return nil, xerrors.Errorf("failed to read directory blocks at offset %#x: %w", offset, err)
 			}
-			entries, err = appendDirEntries(entries, buf)
-			if err != nil {
-				return nil, xerrors.Errorf("failed to extract directory entries: %w", err)
+			// Block by block: no entry reaches into the next one, and a
+			// damaged block does not hide those behind it.
+			for ; len(buf) > 0; buf = buf[blockSize:] {
+				entries, err = appendDirEntries(entries, buf[:blockSize])
+				if err != nil {
+					return nil, xerrors.Errorf("failed to extract directory entries: %w", err)
+				}
 			}
 			offset += chunk
 			size -= chunk
@@ -646,7 +703,7 @@ func (ext4 *FileSystem) Stat(name string) (fs.FileInfo, error) {
 	if err != nil {
 		return nil, ext4.wrapError(op, name, err)
 	}
-	return FileInfo{name: baseName(name), ino: ino, inode: inode}, nil
+	return FileInfo{name: baseName(name), ino: ino, inode: newListedInode(inode)}, nil
 }
 
 // baseName returns the last element of an fs path; "/" for the root.
@@ -670,7 +727,7 @@ func (ext4 *FileSystem) ReadDirInfo(name string) (fs.FileInfo, error) {
 		return FileInfo{
 			name:  "/",
 			ino:   rootInodeNumber,
-			inode: inode,
+			inode: newListedInode(inode),
 		}, nil
 	}
 
@@ -693,7 +750,7 @@ func (ext4 *FileSystem) ReadDirInfo(name string) (fs.FileInfo, error) {
 	if err != nil {
 		return nil, xerrors.Errorf("failed to get inode(%d): %w", ino, err)
 	}
-	return FileInfo{name: fileName, ino: ino, inode: inode}, nil
+	return FileInfo{name: fileName, ino: ino, inode: newListedInode(inode)}, nil
 }
 
 func (ext4 *FileSystem) Open(name string) (fs.File, error) {
@@ -712,22 +769,35 @@ func (ext4 *FileSystem) Open(name string) (fs.File, error) {
 		return nil, ext4.wrapError(op, name, fs.ErrNotExist)
 	}
 
-	fi := FileInfo{
-		name:  path.Base(trimmed),
-		ino:   ino,
-		inode: inode,
-	}
-
-	var f *File
-	if inode.UsesExtents() {
-		f, err = ext4.file(fi, name)
-	} else {
-		f, err = ext4.fileFromBlock(fi, name)
-	}
+	f, err := ext4.openInode(path.Base(trimmed), ino, inode, name)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to get file(inode: %d): %w", ino, err)
 	}
 	return f, nil
+}
+
+// readable refuses files whose blocks do not hold their contents: read as block
+// numbers or as they are, they gave wrong data without an error.
+func readable(inode *Inode) error {
+	switch {
+	case inode.UsesInlineData():
+		return xerrors.New("its data is kept inside the inode (inline_data), which is not supported")
+	case inode.UsesEncryption():
+		return xerrors.New("it is encrypted (fscrypt); its contents cannot be read here")
+	}
+	return nil
+}
+
+// openInode opens the data of a file or of a long symbolic link.
+func (ext4 *FileSystem) openInode(name string, ino int64, inode *Inode, filePath string) (*File, error) {
+	if err := readable(inode); err != nil {
+		return nil, err
+	}
+	fi := FileInfo{name: name, ino: ino, inode: newListedInode(inode)}
+	if inode.UsesExtents() {
+		return ext4.file(fi, inode, filePath)
+	}
+	return ext4.fileFromBlock(fi, inode, filePath)
 }
 
 func (ext4 *FileSystem) ReadLink(name string) (string, error) {
@@ -739,14 +809,22 @@ func (ext4 *FileSystem) ReadLink(name string) (string, error) {
 	if !ok {
 		return "", xerrors.Errorf("unspecified error, entry is not file info %+v", fi)
 	}
-	if !fi.inode.IsSymlink() {
+	if !fi.IsSymlink() {
 		return "", xerrors.Errorf("file is not symlink: %w", fs.ErrInvalid)
 	}
-	return ext4.readLink(fi, name)
+	inode, err := ext4.getInode(fi.ino)
+	if err != nil {
+		return "", xerrors.Errorf("failed to get inode(%d): %w", fi.ino, err)
+	}
+	return ext4.readLink(fi.name, fi.ino, inode, name)
 }
 
-func (ext4 *FileSystem) readLink(fi FileInfo, name string) (string, error) {
-	inode := fi.inode
+// readLink returns the target of the symbolic link inode, found as name in the
+// folder it is in and as filePath by the caller.
+func (ext4 *FileSystem) readLink(name string, ino int64, inode *Inode, filePath string) (string, error) {
+	if err := readable(inode); err != nil {
+		return "", err
+	}
 	size := inode.GetSize()
 	if size < 0 {
 		return "", xerrors.Errorf("symlink inode has an invalid size %d", size)
@@ -767,13 +845,7 @@ func (ext4 *FileSystem) readLink(fi FileInfo, name string) (string, error) {
 		return "", xerrors.Errorf("symlink target of %d bytes exceeds the block size %d",
 			size, ext4.sb.GetBlockSize())
 	}
-	var f *File
-	var err error
-	if inode.UsesExtents() {
-		f, err = ext4.file(fi, name)
-	} else {
-		f, err = ext4.fileFromBlock(fi, name)
-	}
+	f, err := ext4.openInode(name, ino, inode, filePath)
 	if err != nil {
 		return "", xerrors.Errorf("failed to create file reader: %w", err)
 	}
@@ -800,8 +872,8 @@ func (ext4 *FileSystem) Lstat(name string) (fs.FileInfo, error) {
 	return info, nil
 }
 
-func (ext4 *FileSystem) fileFromBlock(fi FileInfo, filePath string) (*File, error) {
-	size := fi.inode.GetSize()
+func (ext4 *FileSystem) fileFromBlock(fi FileInfo, inode *Inode, filePath string) (*File, error) {
+	size := inode.GetSize()
 	if size < 0 {
 		return nil, xerrors.Errorf("inode size %d is invalid", size)
 	}
@@ -814,23 +886,19 @@ func (ext4 *FileSystem) fileFromBlock(fi FileInfo, filePath string) (*File, erro
 		blockSize: blockSize,
 		blocks: &blockAddressSource{
 			fs:        ext4,
-			addr:      parseBlockAddressing(fi.inode),
+			addr:      parseBlockAddressing(inode),
 			blockSize: blockSize,
 		},
 	}, nil
 }
 
-func (ext4 *FileSystem) file(fi FileInfo, filePath string) (*File, error) {
-	if fi.inode.UsesInlineData() {
-		return nil, xerrors.New("inode stores its data inline, which is not supported")
-	}
-
-	size := fi.inode.GetSize()
+func (ext4 *FileSystem) file(fi FileInfo, inode *Inode, filePath string) (*File, error) {
+	size := inode.GetSize()
 	if size < 0 {
 		return nil, xerrors.Errorf("inode size %d is invalid", size)
 	}
 
-	extents, err := ext4.Extents(fi.inode)
+	extents, err := ext4.Extents(inode)
 	if err != nil {
 		return nil, err
 	}

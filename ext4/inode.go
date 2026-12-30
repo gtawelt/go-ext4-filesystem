@@ -144,6 +144,11 @@ func (i *Inode) UsesInlineData() bool {
 	return (i.Flags & INLINE_DATA_FL) != 0
 }
 
+// UsesEncryption reports whether the content is encrypted (fscrypt).
+func (i *Inode) UsesEncryption() bool {
+	return (i.Flags & ENCRYPT_FL) != 0
+}
+
 // GetSize is get inode file size
 func (i *Inode) GetSize() int64 {
 	return (int64(i.SizeHigh) << 32) | int64(i.SizeLo)

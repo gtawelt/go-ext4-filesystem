@@ -14,10 +14,14 @@ const (
 	maxExtentDepth = 5
 	// maxSymlinkDepth bounds chains of symbolic links, like MAXSYMLINKS.
 	maxSymlinkDepth = 40
-	// maxDirEntries bounds one directory listing. A crafted directory that
-	// chains every entry into another block must not exhaust memory; real
-	// directories stay far below this.
-	maxDirEntries = 1 << 20
+	// maxDirBlocks and maxDirBytes bound the blocks of one directory (4 GiB
+	// with blocks of 4 KiB and more): a crafted one can name blocks that take
+	// no space in the image.
+	maxDirBlocks = 1 << 20
+	maxDirBytes  = 4 << 30
+	// minBlocksPerGroup is the smallest value mke2fs accepts (-g), for every
+	// block size from 1 to 64 KiB.
+	minBlocksPerGroup = 256
 	// maxExtentNodes bounds the nodes and extents one extent tree walk may
 	// visit. A crafted tree can point many internal nodes at one block.
 	maxExtentNodes = 1 << 22
@@ -25,6 +29,7 @@ const (
 	// size and type masks of the on-disk inode.
 	FileTypeMask = 0xF000
 
+	ENCRYPT_FL     = 0x00000800
 	INDEX_FL       = 0x00001000
 	EXTENTS_FL     = 0x00080000
 	INLINE_DATA_FL = 0x10000000

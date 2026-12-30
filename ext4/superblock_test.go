@@ -234,16 +234,13 @@ func TestGetGroupDescriptor_SeekOffset(t *testing.T) {
 				BlockPerGroup:  tt.blockPerGroup,
 			}
 
-			gds, err := sb.getGroupDescriptor(*r)
+			gd, err := (&FileSystem{sb: sb, r: r}).groupDescriptor(0)
 			if err != nil {
-				t.Fatalf("getGroupDescriptor() error: %v", err)
+				t.Fatalf("groupDescriptor() error: %v", err)
 			}
-			if len(gds) != 1 {
-				t.Fatalf("expected 1 GD, got %d", len(gds))
-			}
-			if gds[0].InodeTableLo != tt.marker {
+			if gd.InodeTableLo != tt.marker {
 				t.Errorf("InodeTableLo = %#x, want %#x (GD read from wrong offset?)",
-					gds[0].InodeTableLo, tt.marker)
+					gd.InodeTableLo, tt.marker)
 			}
 		})
 	}

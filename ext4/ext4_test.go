@@ -308,16 +308,15 @@ func TestGetInode_SmallInodeSize(t *testing.T) {
 			gd := GroupDescriptor{}
 			gd.InodeTableLo = inodeTableBlock
 
-			fs := &FileSystem{
+			fs := withGroups(&FileSystem{
 				r: r,
 				sb: Superblock{
 					LogBlockSize:  2, // 4096
 					InodeSize:     tt.inodeSize,
 					InodePerGroup: uint32(tt.numInodes),
 				},
-				gds:   []GroupDescriptor{gd},
 				cache: &mockCache[string, any]{},
-			}
+			}, gd)
 
 			for i := 0; i < tt.numInodes; i++ {
 				inodeAddr := int64(i + 1) // inode numbers are 1-based
@@ -358,16 +357,15 @@ func TestGetInode_SmallInodeSizeExtendedFieldsZero(t *testing.T) {
 	gd := GroupDescriptor{}
 	gd.InodeTableLo = inodeTableBlock
 
-	fs := &FileSystem{
+	fs := withGroups(&FileSystem{
 		r: r,
 		sb: Superblock{
 			LogBlockSize:  2,
 			InodeSize:     inodeSize,
 			InodePerGroup: 16,
 		},
-		gds:   []GroupDescriptor{gd},
 		cache: &mockCache[string, any]{},
-	}
+	}, gd)
 
 	inode, err := fs.getInode(1)
 	if err != nil {
@@ -386,4 +384,16 @@ func TestGetInode_SmallInodeSizeExtendedFieldsZero(t *testing.T) {
 	if inode.CtimeExtra != 0 {
 		t.Errorf("CtimeExtra = %#x, want 0", inode.CtimeExtra)
 	}
+}
+
+// withGroups gives a FileSystem made by hand its block groups.
+func withGroups(f *FileSystem, gds ...GroupDescriptor) *FileSystem {
+	if f.sb.BlockPerGroup == 0 {
+		f.sb.BlockPerGroup = 32768
+	}
+	f.sb.BlockCountLo = f.sb.FirstDataBlock + uint32(len(gds))*f.sb.BlockPerGroup
+	for i, gd := range gds {
+		f.groups[i%groupCacheSize].Store(&cachedGroup{group: int64(i), gd: gd})
+	}
+	return f
 }

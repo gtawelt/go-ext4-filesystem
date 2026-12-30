@@ -308,13 +308,17 @@ func (sb *Superblock) validate(volumeSize int64) error {
 		return xerrors.New("ext4 superblock names no block groups")
 	}
 
+	// Only a file system of one group (a small image not made by mke2fs) may
+	// have fewer blocks in a group.
+	if sb.BlockPerGroup < minBlocksPerGroup && groups > 1 {
+		return xerrors.Errorf("implausible ext4 superblock: %d blocks per group", sb.BlockPerGroup)
+	}
+
 	// The layouts below are read with fixed assumptions; refuse file systems
 	// that store their data differently instead of returning wrong content.
+	// Inline data and encryption are properties of a file (see readable).
 	if sb.FeatureRoCompatBigalloc() {
 		return xerrors.New("bigalloc file systems are not supported")
-	}
-	if sb.FeatureIncompatInlineData() {
-		return xerrors.New("file systems with inline data are not supported")
 	}
 	if sb.FeatureIncompatCompression() {
 		return xerrors.New("compressed file systems are not supported")
@@ -335,7 +339,8 @@ func (sb *Superblock) validate(volumeSize int64) error {
 			return xerrors.Errorf("ext4 group descriptor table at offset %#x is outside the volume (%d bytes)",
 				gdtOffset, volumeSize)
 		}
-		if groups*sb.DescSizeBytes() > volumeSize-gdtOffset {
+		// With meta_bg the descriptors are spread over the volume.
+		if !sb.FeatureIncompatMetaBg() && groups*sb.DescSizeBytes() > volumeSize-gdtOffset {
 			return xerrors.Errorf("ext4 group descriptor table of %d groups is outside the volume",
 				groups)
 		}

@@ -21,8 +21,8 @@ func FuzzAppendDirEntries(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if len(entries) > maxDirEntries {
-			t.Fatalf("parsed %d entries, more than maxDirEntries", len(entries))
+		if len(entries) > MaxDirEntries {
+			t.Fatalf("parsed %d entries, more than MaxDirEntries", len(entries))
 		}
 		for _, e := range entries {
 			if len(e.Name) > int(e.RecLen) {
